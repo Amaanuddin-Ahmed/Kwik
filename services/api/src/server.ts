@@ -5,10 +5,12 @@ import { logOperational } from './logger.js';
 
 // Defaults strictly to isolated local emulator configuration (never production!)
 if (!process.env['KWIK_ENV']) process.env['KWIK_ENV'] = 'development';
-if (!process.env['FIREBASE_PROJECT_ID']) process.env['FIREBASE_PROJECT_ID'] = 'demo-kwik-local';
-if (!process.env['FIRESTORE_EMULATOR_HOST']) process.env['FIRESTORE_EMULATOR_HOST'] = '127.0.0.1:8080';
-if (!process.env['FIREBASE_AUTH_EMULATOR_HOST']) process.env['FIREBASE_AUTH_EMULATOR_HOST'] = '127.0.0.1:9099';
-if (!process.env['KWIK_SHEET_ADAPTER']) process.env['KWIK_SHEET_ADAPTER'] = 'local_test_sink';
+if (['development', 'test'].includes(process.env['KWIK_ENV'])) {
+  process.env['FIREBASE_PROJECT_ID'] ||= 'demo-kwik-local';
+  process.env['FIRESTORE_EMULATOR_HOST'] ||= '127.0.0.1:8080';
+  process.env['FIREBASE_AUTH_EMULATOR_HOST'] ||= '127.0.0.1:9099';
+  process.env['KWIK_SHEET_ADAPTER'] ||= 'local_test_sink';
+}
 
 const ctx = createServerContext();
 const handler = createKwikApiHandler(ctx);

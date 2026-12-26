@@ -44,7 +44,8 @@ export async function handleGetWorkspace(ctx: KwikServerContext, principal: Auth
     ctx.db.collection('campusVerifiers').doc(principal.uid).get(),
   ]);
 
-  const memberships = memQs.docs.map((d) => d.data() as MembershipRecord);
+  const memberships = memQs.docs.map((d) => d.data() as MembershipRecord)
+    .filter(m=>['owner','admin','lead','reviewer'].includes(m.role) && (!m.effectiveUntilMs || m.effectiveUntilMs>nowMs) && (!m.effectiveFromMs || m.effectiveFromMs<=nowMs));
   const assignments = assQs.docs
     .map((d) => d.data() as AssignmentRecord)
     .sort((a, b) => a.startsAtMs - b.startsAtMs);
@@ -168,7 +169,15 @@ export async function handleTransferClubOwnership(
     if (!successorUid || successorUid === principal.uid) {
       throw new ApiError(400, OUTCOME_CODES.INVALID_REQUEST, 'Choose a different member as successor.');
     }
-    await privRef.update({ pendingHandoverToUid: successorUid, handoverProposedByUid: principal.uid, handoverProposedAtMs: nowMs });
+    await ctx.db.runTransaction(async tx=>{
+    const privateClub=await tx.get(privRef);
+    if(privateClub.get('accountableOwnerUid')!==principal.uid)
+      throw new ApiError(403,OUTCOME_CODES.FORBIDDEN,'Only the accountable owner can propose a handover.');
+    const successor = await tx.get(ctx.db.collection('memberships').doc(clubId+'_'+successorUid));
+    if (successor.get('status')!=='active' || (successor.get('effectiveUntilMs') && successor.get('effectiveUntilMs')<=nowMs))
+      throw new ApiError(409,OUTCOME_CODES.FORBIDDEN,'Choose a current member of this club.');
+    tx.update(privRef,{ pendingHandoverToUid: successorUid, handoverProposedByUid: principal.uid, handoverProposedAtMs: nowMs });
+    });
     return makeResponse({
       ok: true,
       code: OUTCOME_CODES.OK,
@@ -186,6 +195,9 @@ export async function handleTransferClubOwnership(
         throw new ApiError(403, OUTCOME_CODES.FORBIDDEN, 'No ownership transfer is waiting for your account.');
       }
       const prevOwnerUid = priv.accountableOwnerUid;
+      const [from,to] = await Promise.all([tx.get(ctx.db.collection('memberships').doc(clubId+'_'+prevOwnerUid)),tx.get(ctx.db.collection('memberships').doc(clubId+'_'+principal.uid))]);
+      if (from.get('role')!=='owner' || [from,to].some(m=>m.get('status')!=='active' || (m.get('effectiveUntilMs') && m.get('effectiveUntilMs')<=nowMs)))
+        throw new ApiError(409,OUTCOME_CODES.FORBIDDEN,'Membership changed. Ask the club for a new proposal.');
       tx.update(privRef, {
         accountableOwnerUid: principal.uid,
         backupAdminUid: prevOwnerUid,
@@ -279,7 +291,7 @@ export async function handleCreateEvent(
   const timezone = String(payload['timezone'] ?? 'Asia/Kolkata').trim();
   const startAtMs = Number(payload['startAtMs'] ?? nowMs + 3600_000);
   const endAtMs = Number(payload['endAtMs'] ?? startAtMs + 2 * 3600_000);
-  if (endAtMs <= startAtMs) {
+  if (!Number.isFinite(startAtMs) || !Number.isFinite(endAtMs) || endAtMs <= startAtMs) {
     throw new ApiError(400, OUTCOME_CODES.INVALID_POLICY, 'Event end time must be after the start time.');
   }
 
@@ -296,6 +308,7 @@ export async function handleCreateEvent(
 
   const fieldPurposes: Partial<Record<DisclosableFieldId, string>> = {};
   for (const f of [...requiredFields, ...optionalFields]) {
+    if (!Object.hasOwn(FIELD_CATALOGUE, f)) throw new ApiError(400, OUTCOME_CODES.INVALID_POLICY, 'Unknown field.');
     fieldPurposes[f] = rawPolicy.fieldPurposes?.[f] ?? FIELD_CATALOGUE[f].defaultPurpose;
   }
 
@@ -318,6 +331,12 @@ export async function handleCreateEvent(
     assistanceInstructions: String(rawPolicy.assistanceInstructions ?? 'Visit the staffed help desk near the main entrance.'),
     allowFollowUpOptIn: Boolean(rawPolicy.allowFollowUpOptIn),
     followUpDescription: String(rawPolicy.followUpDescription ?? ''),
+    requireVerifiedAffiliation: rawPolicy.requireVerifiedAffiliation === true,
+    requiredInstitutionKey: rawPolicy.requireVerifiedAffiliation ? club.institutionKey : null,
+    allowVisitors: rawPolicy.allowVisitors === true,
+    waitlistEnabled: rawPolicy.waitlistEnabled === true,
+    fifoWaitlistRank: rawPolicy.fifoWaitlistRank === true,
+    extraSchemaFields: [...new Set([...requiredFields,...optionalFields])],
   };
 
   const eventId = `ev_${randomTokenBase64Url(8)}`;
@@ -529,8 +548,8 @@ export async function handleUpdateEvent(
   });
 }
 
-async function writePublicPreview(ctx: KwikServerContext, ev: EventRecord, sessions: SessionRecord[]): Promise<void> {
-  const preview: PublicEventPreview = {
+function eventPreview(ev:EventRecord,sessions:SessionRecord[]):PublicEventPreview {
+  return {
     eventId: ev.eventId,
     eventCode: ev.eventCode,
     clubId: ev.clubId,
@@ -550,6 +569,9 @@ async function writePublicPreview(ctx: KwikServerContext, ev: EventRecord, sessi
     fieldPurposes: ev.policy.fieldPurposes,
     recipientClubName: ev.policy.recipientClubName,
     destinationType: ev.policy.destinationType,
+    requireVerifiedAffiliation: ev.policy.requireVerifiedAffiliation ?? false,
+    waitlistEnabled: ev.policy.waitlistEnabled ?? false,
+    allowVisitors: ev.policy.allowVisitors ?? false,
     retentionDays: ev.policy.retentionDays,
     offlineAllowed: ev.policy.offlineAllowed,
     offlineMode: ev.policy.offlineMode,
@@ -570,7 +592,43 @@ async function writePublicPreview(ctx: KwikServerContext, ev: EventRecord, sessi
       reEntryRule: s.reEntryRule,
     })),
   };
-  await ctx.db.collection('publicEvents').doc(ev.eventCode).set(preview);
+}
+async function writePublicPreview(ctx:KwikServerContext,ev:EventRecord,_sessions:SessionRecord[]){
+  await ctx.db.runTransaction(async tx=>{
+    const latest=await tx.get(ctx.db.collection('events').doc(ev.eventId));
+    if(!latest.exists)return;
+    const rooms=await tx.get(ctx.db.collection('sessions').where('eventId','==',ev.eventId));
+    tx.set(ctx.db.collection('publicEvents').doc(ev.eventCode),eventPreview(latest.data() as EventRecord,rooms.docs.map(d=>d.data() as SessionRecord)));
+  });
+}
+
+export async function handleCloseEvent(ctx:KwikServerContext,principal:AuthPrincipal,opId:string,payload:Record<string,unknown>){
+  const eventId=String(payload['eventId']??'').trim();
+  if(!eventId||payload['acknowledge']!==true)throw new ApiError(400,OUTCOME_CODES.INVALID_REQUEST,'Confirm the event and review outstanding work.');
+  const ref=ctx.db.collection('events').doc(eventId);
+  const before=await ref.get();
+  if(!before.exists)throw new ApiError(404,OUTCOME_CODES.NOT_FOUND,'Event not found.');
+  await requireClubRole(ctx,principal.uid,before.get('clubId'),['owner','admin','lead']);
+  const nowMs=ctx.clock.nowMs();
+  await ctx.db.runTransaction(async tx=>{
+    const [snap,rooms]=await Promise.all([tx.get(ref),tx.get(ctx.db.collection('sessions').where('eventId','==',eventId))]);
+    const current=snap.data() as EventRecord;
+    if(current.lifecycle==='closed')return;
+    if(current.lifecycle!=='live'||current.revision!==payload['revision'])
+      throw new ApiError(409,OUTCOME_CODES.REVISION_CONFLICT,'Reload the event before closing entry.');
+    const next:EventRecord={...current,lifecycle:'closed',revision:current.revision+1,updatedAtMs:nowMs};
+    const closed=rooms.docs.map(doc=>{
+      const room=doc.data() as SessionRecord;
+      if(room.status==='cancelled')return room;
+      const changed={...room,status:'closed' as const,entryCloseAtMs:Math.min(nowMs,room.entryCloseAtMs),revision:(room.revision??0)+1};
+      tx.set(doc.ref,changed);
+      return changed;
+    });
+    tx.set(ref,next);
+    tx.set(ctx.db.collection('publicEvents').doc(next.eventCode),eventPreview(next,closed));
+  });
+  await writeAuditRecord(ctx,{actorUid:principal.uid,clubId:before.get('clubId'),eventId,action:'closeEvent',resourceRef:'events/'+eventId,result:'ok'});
+  return makeResponse({ok:true,code:OUTCOME_CODES.OK,operationId:opId,serverTimeMs:nowMs,message:'Entry closed. Previous approvals and eligible offline captures can still settle within their deadlines.'});
 }
 
 export async function handlePublishPolicy(
@@ -620,6 +678,11 @@ export async function handlePublishPolicy(
   };
 
   await ctx.db.runTransaction(async (tx) => {
+    const current = await tx.get(evRef);
+    const latest = await tx.getAll(...sesQs.docs.map(d=>d.ref));
+    if (current.get('revision')!==ev.revision || ['cancelled','closed'].includes(current.get('lifecycle')) ||
+        latest.some((doc,i)=>!doc.updateTime?.isEqual(sesQs.docs[i]!.updateTime!)))
+      throw new ApiError(409,OUTCOME_CODES.CONFLICT,'Event changed. Refresh before publishing.');
     tx.set(evRef, nextEv);
     tx.set(ctx.db.collection('policyVersions').doc(`${eventId}_v${nextVersion}`), {
       eventId,
@@ -754,6 +817,9 @@ export async function handleImportRoster(
   const ev = evSnap.data() as EventRecord;
   await requireClubRole(ctx, principal.uid, ev.clubId, ['owner', 'admin', 'lead']);
 
+  if (sessionId && (await ctx.db.collection('sessions').doc(sessionId).get()).data()?.['eventId'] !== eventId) {
+    throw new ApiError(400, OUTCOME_CODES.WRONG_SESSION, 'Select a session in this event.');
+  }
   if (!basisConfirmed && !previewOnly) {
     throw new ApiError(400, OUTCOME_CODES.INVALID_REQUEST, 'Confirm the basis for importing existing registrations before committing.');
   }
@@ -791,6 +857,7 @@ export async function handleImportRoster(
   const nameIdx = idxOf('name');
   const poolIdx = idxOf('seat_pool');
 
+  const byRow = new Map<number, Record<string,unknown>>();
   const seenIdentity = new Map<string, number>();
   const duplicateGroups: { key: string; rows: number[] }[] = [];
   const rejectedRows: { rowNumber: number; reason: string }[] = [];
@@ -811,12 +878,15 @@ export async function handleImportRoster(
       continue;
     }
 
-    const identityKey = rawEmail ? `e:${rawEmail}` : rawRoll ? `r:${instKey}:${normaliseRollForInstitution(rawRoll)}` : '';
+    const identities = ['ref:' + extRef, rawEmail && 'email:' + rawEmail, rawRoll && 'roll:' + instKey + ':' + normaliseRollForInstitution(rawRoll)].filter(Boolean);
     let isDuplicate = false;
-    if (identityKey) {
+    for (const rawKey of identities) {
+      const identityKey = sha256Hex(rawKey);
       const prev = seenIdentity.get(identityKey);
       if (prev != null) {
         isDuplicate = true;
+        const earlier = byRow.get(prev);
+        if (earlier) earlier['status'] = 'duplicate_conflict';
         const g = duplicateGroups.find((x) => x.key === identityKey);
         if (g) g.rows.push(rowNum);
         else duplicateGroups.push({ key: identityKey, rows: [prev, rowNum] });
@@ -840,12 +910,22 @@ export async function handleImportRoster(
       claimedByUid: null,
       cleanupAtMs: ev.endAtMs + ev.policy.retentionDays * 86_400_000,
     });
+    byRow.set(rowNum, staged[staged.length-1]!);
   }
 
+  // Email and roll can identify exactly the same set of duplicate rows.
+  const uniqueGroups = [...new Map(duplicateGroups.map(g=>[g.rows.join(','),g])).values()];
+  duplicateGroups.splice(0,duplicateGroups.length,...uniqueGroups);
   if (!previewOnly) {
-    for (const item of staged) {
-      // Mark earlier matching rows as duplicate_conflict too so neither admits automatically!
-      await ctx.db.collection('registrations').doc(String(item['regId'])).set(item);
+    const entries = [...new Map(staged.map(item=>[String(item['regId']),item])).entries()];
+    for (let start=0;start<entries.length;start+=200) {
+      const group = entries.slice(start,start+200);
+      await ctx.db.runTransaction(async tx=>{
+        const docs = await tx.getAll(...group.map(([id])=>ctx.db.collection('registrations').doc(id)));
+        docs.forEach((doc,i)=>{
+          if (!doc.data()?.['claimedByUid']) tx.set(doc.ref,group[i]![1]);
+        });
+      });
     }
     const importId = `imp_${randomTokenBase64Url(6)}`;
     await ctx.db.collection('rosterImports').doc(importId).set({
@@ -897,6 +977,16 @@ export async function handleCreateInvite(
   const gateLabel = String(payload['gateLabel'] ?? 'Main door').trim();
   const shiftLabel = String(payload['shiftLabel'] ?? 'Door shift').trim();
   const expiresAtMs = Number(payload['expiresAtMs'] ?? nowMs + 12 * 3600_000);
+
+  if (!Number.isFinite(expiresAtMs) || expiresAtMs<=nowMs || sessionIds.length>100)
+    throw new ApiError(400,OUTCOME_CODES.INVALID_REQUEST,'Check shift duration and session count.');
+  const chosenSessions=await ctx.db.getAll(...sessionIds.map(id=>ctx.db.collection('sessions').doc(id)));
+  for (const snap of chosenSessions) {
+    const session=snap.data() as SessionRecord | undefined;
+    if (!session || session.eventId!==eventId || ['closed','cancelled'].includes(session.status))
+      throw new ApiError(403,OUTCOME_CODES.WRONG_SESSION,'Choose an active session for this event.');
+    if (!session.gates.some(g=>g.gateId===gateId)) throw new ApiError(403,OUTCOME_CODES.WRONG_GATE,'Choose a gate in this session.');
+  }
 
   const shortCode = generateShortInviteCode();
   const linkToken = randomTokenBase64Url(18);
@@ -1303,9 +1393,9 @@ export async function handleGetEventReport(
   const distinctPeople = new Set(attDocs.map((a) => String(a['subjectUid']))).size;
   const assistedRecords = attDocs.filter((a) => a['subjectKind'] === 'assisted').length;
   const reqDocs = reqQs.docs.map((d) => d.data() as Record<string, unknown>).filter((r) => !sessionFilter || r['sessionId'] === sessionFilter);
-  const pendingApprovals = reqDocs.filter((r) => r['status'] === 'pending').length;
+  const pendingApprovals = reqDocs.filter((r) => r['status'] === 'pending' && Number(r['deadlineAtMs'])>nowMs).length;
   const declined = reqDocs.filter((r) => r['status'] === 'declined').length;
-  const expired = reqDocs.filter((r) => r['status'] === 'expired').length;
+  const expired = reqDocs.filter((r) => r['status'] === 'expired' || (r['status']==='pending' && Number(r['deadlineAtMs'])<=nowMs)).length;
 
   const attempts = attAttemptsQs.docs.map((d) => d.data() as Record<string, unknown>).filter((a) => !sessionFilter || a['sessionId'] === sessionFilter);
   const duplicates = attempts.filter((a) => a['code'] === OUTCOME_CODES.ALREADY_CHECKED_IN).length;
@@ -1351,6 +1441,7 @@ export async function handleGetEventReport(
   const lastReportedOfflinePending = activeDevices.reduce((acc, d) => acc + (d.lastPendingCount || 0), 0);
 
   const provisionalReasons: string[] = [];
+  if (lastReportedOfflinePending>0) provisionalReasons.push('One or more devices last reported unsent scans.');
   if (pendingApprovals > 0) provisionalReasons.push(`${pendingApprovals} approval(s) still awaiting attendee decision.`);
   if (openCases > 0) provisionalReasons.push(`${openCases} review case(s) remain open.`);
   if (activeDevices.some((d) => d.missingCloseout || d.lostFlagged)) {

@@ -310,6 +310,13 @@ test('A02/A08/A10 + B01/B02/B04/B05/B06/B07/B09/B10/B11/B12: races, revocations,
   const outcomes = new Set([d1.body.code, d2.body.code]);
   assert.equal(outcomes.size, 1); // Both converge on the SAME winning terminal decision!
 
+  for(const [uid,op,gate] of [[s.vol1,scanA.body.operationId,'west'],[s.vol2,scanB.body.operationId,'east']] as const){
+    const projection=await ctx.db.collection('scannerProjections').doc(uid).collection('items').doc(op).get();
+    assert.equal(projection.get('gateId'),gate);
+    assert.equal(projection.get('status'),'resolved');
+    assert.equal(projection.get('code'),d1.body.code);
+  }
+
   // B12: Exit twice -> releases occupancy at most once; re-entry allowed under limited_reentry
   if (d1.body.code === OUTCOME_CODES.CHECKED_IN) {
     const pRe = await cmd<{ qrPayload: string }>('stu_b1', 'issuePresentation', { mode: 'general' });
@@ -559,4 +566,102 @@ test('Section 15 Exercise 1: 100 attendees, 5 scanners, 70 adv, 20 man, 5 decl, 
   const jobsCount = (await ctx.db.collection('exportJobs').where('eventId', '==', s.eventId).get()).size;
   assert.equal(attCount, 90, 'Expected 90 unique confirmed attendance records');
   assert.equal(jobsCount, 90, 'Expected 90 desired sheet export jobs');
+});
+
+test('Gate scope, offline retry identity, pending duplicates, roster identity and entry window', async () => {
+  const s = await seedClubAndWorkshop('boundary');
+  const uid = 'boundary_guest';
+  const base = {eventId:s.eventId,sessionId:s.sessionId};
+  await cmd(uid,'saveProfile',{displayName:'Test guest',contactEmail:'other@example.invalid'});
+  const roster = await cmd(s.lead,'importRoster',{...base,basisConfirmed:true,csv:'registration_ref,email\nA,other@example.invalid\nB,boundary_guest@example.invalid\nC,duplicate@example.invalid\nD,duplicate@example.invalid'});
+  assert.equal(roster.body.ok,true);
+  const claim = async (registrationRef:string) => (await cmd(uid,'claimRegistration',{...base,registrationRef})).body.code;
+  assert.equal(await claim('C'),OUTCOME_CODES.DUPLICATE_REGISTRATION);
+  assert.equal(await claim('D'),OUTCOME_CODES.DUPLICATE_REGISTRATION);
+  assert.equal(await claim('A'),OUTCOME_CODES.CONFLICT);
+  assert.equal(await claim('B'),OUTCOME_CODES.OK);
+  const prep = await cmd<{offlineQrPayload:string}>(uid,'prepareSession',{...base,decisionMode:'manual',prepareOffline:true,selectedFields:['name']});
+  const item = {operationId:'capture_boundary',qrPayload:prep.body.data!.offlineQrPayload,sessionId:s.sessionId,gateId:'west',claimedCapturedAtMs:clock.nowMs()};
+  async function upload(change:Partial<typeof item>={},other=false) {
+    const res = await cmd<{outcomes:{code:string;requestId?:string}[]}>(other?s.vol2:s.vol1,'uploadCapture',{assignmentId:other?s.asg2:s.asg1,items:[{...item,...change}]});
+    return res.body.data!.outcomes[0]!;
+  }
+  assert.equal((await upload({gateId:'east'})).code,OUTCOME_CODES.WRONG_GATE);
+  assert.equal((await upload({sessionId:'other'})).code,OUTCOME_CODES.WRONG_SESSION);
+  const first = await upload();
+  assert.equal(first.code,OUTCOME_CODES.WAIT_FOR_APPROVAL);
+  assert.ok(first.requestId);
+  assert.equal((await upload()).requestId,first.requestId);
+  assert.equal((await upload({operationId:'same_manual'})).requestId,first.requestId);
+  assert.equal((await upload({gateId:'east'},true)).code,OUTCOME_CODES.OPERATION_CONFLICT);
+  await ctx.db.collection('sessions').doc(s.sessionId).update({entryCloseAtMs:clock.nowMs()-1});
+  assert.equal((await cmd(s.vol1,'submitScan',{...item,assignmentId:s.asg1})).body.code,OUTCOME_CODES.EXPIRED);
+});
+
+test('Waitlist membership, offer ownership, expiry and one seat charged only once', async()=>{
+  const s=await seedClubAndWorkshop('offers',{cap:1,offlineAllowed:false});
+  const ids={eventId:s.eventId,sessionId:s.sessionId};
+  const user='queued_guest';
+  await cmd(user,'saveProfile',{displayName:'Waiting student'});
+  const wait=(uid:string,action:string)=>cmd(uid,'manageWaitlist',{...ids,action});
+  assert.equal((await wait(user,'join')).body.code,OUTCOME_CODES.INVALID_POLICY);
+  await ctx.db.collection('events').doc(s.eventId).update({'policy.waitlistEnabled':true});
+  assert.equal((await wait(user,'join')).body.code,OUTCOME_CODES.WAITLISTED);
+  assert.equal((await wait(user,'join')).body.code,OUTCOME_CODES.CONFLICT);
+  assert.equal((await wait(user,'withdraw')).body.code,OUTCOME_CODES.CANCELLED);
+  assert.equal((await wait(user,'join')).body.code,OUTCOME_CODES.WAITLISTED);
+  assert.equal((await wait(s.vol1,'offer')).status,403);
+  assert.equal((await wait(s.lead,'offer')).body.ok,true);
+  const offer=async()=> (await apiGet<{offers:{offerId:string;status:string}[]}>(user,'/v1/offers')).body.data!.offers.find(o=>o.status==='active')!.offerId;
+  const claim=(uid:string,offerId:string)=>cmd(uid,'respondSeatOffer',{offerId,decision:'claim'});
+  const id=await offer();
+  assert.equal((await claim(s.vol1,id)).status,404);
+  clock.advanceMs(16*60000);
+  assert.equal((await claim(user,id)).body.code,OUTCOME_CODES.OFFER_EXPIRED);
+  await wait(user,'join');
+  await wait(s.lead,'offer');
+  const next=await offer();
+  assert.equal((await claim(user,next)).body.ok,true);
+  assert.equal((await claim(user,next)).body.ok,false);
+  const qr=await cmd<{qrPayload:string}>(user,'issuePresentation',{mode:'general'});
+  const attempt=await cmd<{requestId:string}>(s.vol1,'submitScan',{assignmentId:s.asg1,sessionId:s.sessionId,gateId:'west',qrPayload:qr.body.data!.qrPayload});
+  assert.equal(attempt.body.code,OUTCOME_CODES.WAIT_FOR_APPROVAL);
+  const decision=await cmd(user,'decideRequest',{requestId:attempt.body.data!.requestId,decision:'approve',previewRevision:1,selectedFields:['name']});
+  assert.equal(decision.body.code,OUTCOME_CODES.CHECKED_IN);
+  assert.equal((await ctx.db.collection('sessions').doc(s.sessionId).get()).get('remainingSeats'),0);
+});
+
+test('B09 competing approval for a last seat preserves the other student’s privacy',async()=>{
+  const s=await seedClubAndWorkshop('lastseat',{cap:1,offlineAllowed:false});
+  const decisions=[];
+  for (const uid of ['request_1','request_2']){
+    await cmd(uid,'saveProfile',{displayName:'Last seat'});
+    const qr=await cmd<{qrPayload:string}>(uid,'issuePresentation',{mode:'general'});
+    const submission=await cmd<{requestId:string}>(s.vol1,'submitScan',{qrPayload:qr.body.data!.qrPayload,assignmentId:s.asg1,sessionId:s.sessionId,gateId:'west'});
+    assert.equal(submission.body.code,OUTCOME_CODES.WAIT_FOR_APPROVAL);
+    decisions.push(()=>cmd(uid,'decideRequest',{requestId:submission.body.data!.requestId,decision:'approve',selectedFields:['name'],previewRevision:1}));
+  }
+  const both=await Promise.all(decisions.map(d=>d()));
+  assert.deepEqual(both.map(r=>r.body.code).sort(),[OUTCOME_CODES.CHECKED_IN,OUTCOME_CODES.SESSION_FULL]);
+  for(const collection of ['attendance','exportJobs']){
+    assert.equal((await ctx.db.collection(collection).where('eventId','==',s.eventId).get()).size,1);
+  }
+});
+
+test('Event closeout stops fresh entry, keeps earlier settlement and prevents republication',async()=>{
+  const s=await seedClubAndWorkshop('closing');
+  const guest='early_guest';
+  await cmd(guest,'saveProfile',{displayName:'Early guest'});
+  const prep=await cmd<{grantId:string;offlineQrPayload:string}>(guest,'prepareSession',{eventId:s.eventId,sessionId:s.sessionId,decisionMode:'advance',prepareOffline:true,selectedFields:['name']});
+  assert.ok(prep.body.data?.offlineQrPayload);
+  const captured=clock.nowMs();
+  clock.advanceMs(1000);
+  const info={eventId:s.eventId,acknowledge:true,revision:(await ctx.db.collection('events').doc(s.eventId).get()).get('revision')};
+  assert.equal((await cmd(s.vol1,'closeEvent',info)).status,403);
+  assert.equal((await cmd(s.lead,'closeEvent',{...info,revision:-1})).body.ok,false);
+  assert.equal((await cmd(s.lead,'closeEvent',info)).body.ok,true);
+  assert.equal((await cmd(s.lead,'publishPolicy',info)).body.ok,false);
+  assert.equal((await cmd(guest,'issuePresentation',{mode:'prepared',grantId:prep.body.data!.grantId})).body.ok,false);
+  const late=await cmd<{outcomes:{code:string}[]}>(s.vol1,'uploadCapture',{assignmentId:s.asg1,items:[{operationId:'capture_close_1',qrPayload:prep.body.data!.offlineQrPayload,sessionId:s.sessionId,gateId:'west',claimedCapturedAtMs:captured}]});
+  assert.equal(late.body.data!.outcomes[0]!.code,OUTCOME_CODES.CHECKED_IN);
 });

@@ -61,6 +61,9 @@ export async function authenticateRequest(
     // Check server-side global revocation marker (K08) and per-device session registry (A7)
     const accSnap = await ctx.db.collection('accounts').doc(decoded.uid).get();
     if (accSnap.exists) {
+      if (['locked', 'deletion_pending', 'closed', 'limited_pending_review'].includes(String(accSnap.data()?.['lifecycle']))) {
+        throw new ApiError(403, OUTCOME_CODES.ACCOUNT_RESTRICTED, 'This account needs review. Contact support.');
+      }
       const revokedAfterMs = Number(accSnap.data()?.['revokedAfterMs'] ?? 0);
       if (revokedAfterMs > 0 && authTimeMs < revokedAfterMs) {
         throw new ApiError(401, OUTCOME_CODES.UNAUTHENTICATED, 'This session was signed out. Sign in again.');
@@ -75,7 +78,7 @@ export async function authenticateRequest(
         .collection('sessions')
         .doc(sessionId)
         .get();
-      if (sesSnap.exists && sesSnap.data()?.['status'] === 'revoked') {
+      if (!sesSnap.exists || sesSnap.data()?.['status'] !== 'active') {
         throw new ApiError(401, OUTCOME_CODES.UNAUTHENTICATED, 'This device session was revoked. Sign in again.');
       }
     }
@@ -114,8 +117,8 @@ export async function requireClubRole(
   if (!doc.exists) {
     throw new ApiError(403, OUTCOME_CODES.FORBIDDEN, 'You do not have access to this club.');
   }
-  const data = doc.data() as { role: ClubRole; status: string; effectiveUntilMs?: number | null };
-  if (data.status !== 'active') {
+  const data = doc.data() as { role: ClubRole; status: string; effectiveFromMs?:number; effectiveUntilMs?: number | null };
+  if (data.status !== 'active' || (data.effectiveFromMs && data.effectiveFromMs>ctx.clock.nowMs())) {
     throw new ApiError(403, OUTCOME_CODES.FORBIDDEN, 'Your club membership is not active.');
   }
   if (data.effectiveUntilMs != null && data.effectiveUntilMs <= ctx.clock.nowMs()) {
@@ -271,7 +274,7 @@ export function createFirestoreWorkerStore(ctx: KwikServerContext): WorkerStoreA
       const snap = await ctx.db.collection('integrations').doc(destinationKey).get();
       if (!snap.exists) return null;
       const d = snap.data() as Record<string, unknown>;
-      if (!d['spreadsheetId'] || !d['credentialRef']) return null;
+      if (d['provider']==='none' || !d['spreadsheetId'] || !d['credentialRef']) return null;
       return {
         destinationKey,
         clubId: String(d['clubId']),

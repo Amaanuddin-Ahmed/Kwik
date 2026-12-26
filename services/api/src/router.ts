@@ -20,6 +20,7 @@ import {
 } from './handlers/student.js';
 import {
   handleApproveShift,
+  handleCloseEvent,
   handleCancelSession,
   handleCloseShift,
   handleCreateClub,
@@ -183,11 +184,13 @@ export function createKwikApiHandler(ctx: KwikServerContext) {
       if (req.method === 'GET' && path === '/v1/oauth/google/callback') {
         const state = url.searchParams.get('state') ?? '';
         const code = url.searchParams.get('code') ?? '';
-        if (!state || !code) {
+        if (!state || (!code && !url.searchParams.has('error'))) {
           throw new ApiError(400, OUTCOME_CODES.INVALID_REQUEST, 'Missing OAuth state or code.');
         }
         const cb = await handleGoogleOAuthCallback(ctx, state, code);
         res.statusCode = 302;
+        res.setHeader('Cache-Control','no-store');
+        res.setHeader('Referrer-Policy','no-referrer');
         res.setHeader('Location', cb.redirectTo);
         res.end();
         return;
@@ -196,6 +199,19 @@ export function createKwikApiHandler(ctx: KwikServerContext) {
       // --- Authenticated routes ---
       const sessionHeader = typeof req.headers['x-kwik-session-id'] === 'string' ? req.headers['x-kwik-session-id'] : undefined;
       const principal = await authenticateRequest(ctx, req.headers.authorization, sessionHeader);
+      // An email action or public invitation never grants access to the organiser workspace.
+      const preVerification = ['/v1/commands/bootstrapAccount', '/v1/commands/syncEmailVerification',
+        '/v1/commands/requestEmailChange', '/v1/commands/finalizeEmailChange',
+        '/v1/commands/reserveVerificationSend', '/v1/commands/revokeSessions', '/v1/commands/saveProfile'];
+      if (!principal.emailVerified && !preVerification.includes(path)) {
+        throw new ApiError(403, OUTCOME_CODES.EMAIL_NOT_VERIFIED, 'Verify your email and refresh your session.');
+      }
+      if (['/v1/commands/repairIdentityOperations', '/v1/commands/runCleanupJob'].includes(path)) {
+        const admin = await ctx.auth.getUser(principal.uid);
+        if (admin.customClaims?.['kwikMaintenance'] !== true) {
+          throw new ApiError(403, OUTCOME_CODES.FORBIDDEN, 'Maintenance permission required.');
+        }
+      }
       const headerDevice = typeof req.headers['x-kwik-device-id'] === 'string' ? req.headers['x-kwik-device-id'] : 'web-device';
 
       // v2 MGIT edition GET endpoints
@@ -359,11 +375,21 @@ export function createKwikApiHandler(ctx: KwikServerContext) {
         return;
       }
 
+      async function authorisedDemoSheet(id: string) {
+        if (!/^[\w-]+$/.test(id)) throw new ApiError(400, OUTCOME_CODES.INVALID_REQUEST, 'Select an event.');
+        const ev = (await ctx.db.collection('events').doc(id).get()).data();
+        if (!ev) throw new ApiError(404, OUTCOME_CODES.NOT_FOUND, 'Event not found.');
+        const club = String(ev['clubId']);
+        await requireClubRole(ctx, principal.uid, club, ['owner','admin','lead']);
+        const binding = (await ctx.db.collection('integrations').doc(club + '_' + id).get()).data();
+        return binding?.['provider'] === 'local_test_sink' ? binding['spreadsheetId'] : null;
+      }
       // Non-production Local Test Sink inspection & fault injection endpoints
       if (req.method === 'GET' && path === '/v1/dev/sinks') {
         if (ctx.env.env === 'production' || !ctx.localSink) {
           throw new ApiError(403, OUTCOME_CODES.UNSAFE_ENV, 'Local test sink inspection is disabled.');
         }
+        const sheetId = await authorisedDemoSheet(url.searchParams.get('eventId') ?? '');
         sendJson(
           res,
           200,
@@ -372,8 +398,9 @@ export function createKwikApiHandler(ctx: KwikServerContext) {
             code: OUTCOME_CODES.OK,
             operationId: fallbackOpId,
             serverTimeMs: ctx.clock.nowMs(),
-            message: 'Local test sink snapshot (NON-PRODUCTION ONLY).',
-            data: { isMock: true, spreadsheets: ctx.localSink.listSpreadsheets() },
+            message: 'Local test register for this event.',
+            data: { isMock: true, spreadsheets: ctx.localSink.listSpreadsheets().filter(
+              sheet => sheet.spreadsheetId === sheetId) },
           })
         );
         return;
@@ -385,12 +412,10 @@ export function createKwikApiHandler(ctx: KwikServerContext) {
         }
         const body = await readJsonBody(req);
         const eventId = String(body['eventId'] ?? '');
-        const evSnap = await ctx.db.collection('events').doc(eventId).get();
-        if (evSnap.exists) {
-          const ev = evSnap.data() as { clubId: string };
-          await requireClubRole(ctx, principal.uid, ev.clubId, ['owner', 'admin', 'lead']);
-        }
         const spreadsheetId = String(body['spreadsheetId'] ?? '');
+        if (!spreadsheetId || spreadsheetId !== await authorisedDemoSheet(eventId)) {
+          throw new ApiError(403, OUTCOME_CODES.FORBIDDEN, 'No test register for this event.');
+        }
         const kind = String(body['kind'] ?? '');
         if (kind === 'timeout_after_write') ctx.localSink.setFaults(spreadsheetId, { timeoutAfterWriteCount: 1 });
         else if (kind === 'rate_limit') ctx.localSink.setFaults(spreadsheetId, { rateLimitCount: 1 });
@@ -469,6 +494,9 @@ export function createKwikApiHandler(ctx: KwikServerContext) {
           case 'publishPolicy':
             result = await handlePublishPolicy(ctx, principal, opId, payload);
             break;
+          case 'closeEvent':
+            result = await handleCloseEvent(ctx,principal,opId,payload);
+            break;
           case 'cancelSession':
             result = await handleCancelSession(ctx, principal, opId, payload);
             break;
@@ -539,6 +567,20 @@ export function createKwikApiHandler(ctx: KwikServerContext) {
             result = await handleRunCleanupJob(ctx, principal, opId);
             break;
           // v2 MGIT edition commands
+          case 'reserveVerificationSend': {
+            const ref = ctx.db.collection('verificationCooldowns').doc(principal.uid);
+            const now = ctx.clock.nowMs();
+            await ctx.db.runTransaction(async tx => {
+              const prior = await tx.get(ref);
+              if (Number(prior.data()?.['nextAtMs'] ?? 0) > now) {
+                throw new ApiError(429, OUTCOME_CODES.RATE_LIMITED, 'Wait one minute before requesting another link.');
+              }
+              tx.set(ref, { nextAtMs: now + 60_000 });
+            });
+            result = makeResponse({ ok: true, code: OUTCOME_CODES.OK, operationId: opId,
+              serverTimeMs: now, message: 'Verification request allowed.' });
+            break;
+          }
           case 'bootstrapAccount':
             result = await handleBootstrapAccount(ctx, principal, opId, deviceId, payload);
             break;

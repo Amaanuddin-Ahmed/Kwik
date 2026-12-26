@@ -108,6 +108,10 @@ test('K01/K05/K06/K08/K09/K10/K11: Email uniqueness, crash resume, verified-pass
   assert.equal(b1.ok, true);
   assert.equal(b2.ok, true);
 
+  const workspace = await fetch(baseUrl + '/v1/workspace', { headers: { Authorization: 'Bearer ' + unverified.idToken } });
+  assert.equal(workspace.status, 403);
+  const sends = await Promise.all([1, 2].map(() => cmd(unverified.idToken, 'reserveVerificationSend', {})));
+  assert.equal(sends.filter(r => r.ok).length, 1);
   // K06: Unverified email cannot issue a real pass, even after saving a profile!
   await cmd(unverified.idToken, 'saveProfile', { displayName: 'K06 Student' });
   const blockedPass = await cmd(unverified.idToken, 'issuePresentation', { mode: 'general' });
@@ -145,8 +149,13 @@ test('K01/K05/K06/K08/K09/K10/K11: Email uniqueness, crash resume, verified-pass
   await cmd(fresh.idToken, 'saveProfile', { displayName: 'K06 Student', contactEmail: 'cert.keep@example.invalid' });
   const chg = await cmd<{ changeOperationId: string }>(fresh.idToken, 'requestEmailChange', { newEmail: 'k09.new@example.invalid' });
   assert.equal(chg.ok, true);
+  const premature = await cmd(fresh.idToken, 'finalizeEmailChange', {changeOperationId: chg.data?.['changeOperationId']});
+  assert.equal(premature.ok, false, 'Old verified login cannot complete a new address change');
   // Simulate Auth completing change while app died before finalizing DB
   await ctx.auth.updateUser('k06_user', { email: 'k09.new@example.invalid', emailVerified: true });
+  const deniedRepair = await cmd(ver.idToken, 'repairIdentityOperations', {});
+  assert.equal(deniedRepair.code, OUTCOME_CODES.FORBIDDEN);
+  await ctx.auth.setCustomUserClaims('ver_test', { kwikMaintenance: true });
   const repair = await cmd<{ repaired: number }>(ver.idToken, 'repairIdentityOperations', {});
   assert.ok((repair.data?.repaired ?? 0) >= 1);
   // Sign in with the NEW verified login email (Firebase Auth revokes pre-change token!)
@@ -197,6 +206,16 @@ test('K02/K03/K04/K27: Institution-wide roll uniqueness race, leading zeros, inv
   const approveL = await cmd(ver.idToken, 'reviewAcademicClaim', { claimId: clL.data!.claim.claimId, decision: 'approve', reason: 'Other college match' });
   assert.equal(approveL.ok, true);
 
+  assert.equal((await cmd(s2.idToken,'submitAcademicClaim',{affiliationId:affL.data!.affiliation.id,institutionKey:'mgit',rollNumber:'0042'})).ok,false);
+  assert.equal((await cmd(ver.idToken,'reviewAcademicClaim',{claimId:clL.data!.claim.claimId,decision:'decline',reason:'Late decision'})).ok,false);
+  assert.equal((await cmd(s2.idToken,'manageAffiliation',{mode:'select',id:affL.data!.affiliation.id,profileRevision:-1})).code,OUTCOME_CODES.REVISION_CONFLICT);
+  for (const id of [affB.data!.affiliation.id,affL.data!.affiliation.id]){
+    assert.equal((await cmd(s2.idToken,'manageAffiliation',{mode:'select',id})).ok,true);
+    assert.equal((await ctx.db.collection('profiles').doc('k02_b').get()).get('defaultAffiliationId'),id);
+  }
+  const colleges=await ctx.db.collection('profiles').doc('k02_b').collection('affiliations').get();
+  assert.equal(colleges.size,2);
+  assert.equal(colleges.docs.find(d=>d.id===affL.data!.affiliation.id)?.get('verified'),true);
   // K27: Unverified claim blocked at restricted event; visitor route works at visitor-friendly event
   const now = Date.now();
   await ctx.db.collection('events').doc('ev_k27_rest').set({
@@ -235,6 +254,14 @@ test('K17/K19/K20/K21/K22/K23/K24/K25/K26/K30: Directory idempotency, authority 
   assert.equal(deniedCreate.ok, false);
   assert.equal(deniedCreate.code, OUTCOME_CODES.FORBIDDEN);
 
+  assert.equal((await cmd(owner.idToken,'reviewClubApplication',{applicationId:applyRes.data!.application.applicationId,decision:'declined'})).code,OUTCOME_CODES.CONFLICT);
+  assert.equal((await cmd(owner.idToken,'appointOfficer',{clubId:'club_k19',targetUid:'k19_owner',role:'lead'})).ok,false);
+  assert.equal((await cmd(owner.idToken,'transferClubOwnership',{clubId:'club_k19',action:'propose',successorUid:'k19_mem'})).ok,true);
+  assert.equal((await cmd(owner.idToken,'transferClubOwnership',{clubId:'club_k19',action:'accept'})).ok,false);
+  assert.equal((await cmd(member.idToken,'transferClubOwnership',{clubId:'club_k19',action:'accept'})).ok,true);
+  assert.equal((await cmd(member.idToken,'transferClubOwnership',{clubId:'club_k19',action:'accept'})).ok,false);
+  assert.equal((await cmd(member.idToken,'transferClubOwnership',{clubId:'club_k19',action:'propose',successorUid:'k19_owner'})).ok,true);
+  assert.equal((await cmd(owner.idToken,'transferClubOwnership',{clubId:'club_k19',action:'accept'})).ok,true);
   // K20: Appoint officer with expired term -> immediate denial
   await cmd(owner.idToken, 'appointOfficer', { clubId: 'club_k19', targetUid: 'k19_mem', role: 'lead', effectiveUntilMs: Date.now() - 1000 });
   const expiredCreate = await cmd(member.idToken, 'createEvent', { clubId: 'club_k19', title: 'Expired Officer Event' });

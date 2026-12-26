@@ -1,5 +1,6 @@
 import {
   buildSafeCsv,
+  buildManagedHeaders,
   FULL_MANAGED_HEADERS,
   OUTCOME_CODES,
   projectRowValues,
@@ -352,6 +353,9 @@ export async function handleConnectDestination(
     });
   }
 
+  if (provider !== 'local_test_sink' || !ctx.sheetAdapter.isMock) {
+    throw new ApiError(409,OUTCOME_CODES.INVALID_REQUEST,'Use the verified OAuth flow to connect a Google account.');
+  }
   const accountEmail = String(payload['accountEmail'] ?? 'club-sheet@example.invalid').trim();
   const title = `kwik — ${ev.title} — ${formatIsoWithOffset(ev.startAtMs, ev.timezone).slice(0, 10)}`;
   const tabTitle = String(payload['tabTitle'] ?? 'Attendance').trim();
@@ -359,7 +363,7 @@ export async function handleConnectDestination(
     credentialRef: accountEmail,
     title,
     tabTitle,
-    headers: FULL_MANAGED_HEADERS,
+    headers: buildManagedHeaders(ev.policy.extraSchemaFields),
   });
 
   // Update event policy destinationType so disclosure notices reflect the connected sheet
@@ -379,7 +383,8 @@ export async function handleConnectDestination(
     status: 'connected',
     destinationRevision: ev.destinationRevision,
     nextRowPointer: 2,
-    columns: [...FULL_MANAGED_HEADERS],
+    columns: buildManagedHeaders(ev.policy.extraSchemaFields),
+    extraSchemaFields: ev.policy.extraSchemaFields ?? [],
     allowCsvDownload: ev.policy.allowCsvDownload,
     lastVerifiedAtMs: nowMs,
     lastWriteAtMs: null,
@@ -408,7 +413,7 @@ export async function handleStartGoogleOAuth(
 ) {
   const nowMs = ctx.clock.nowMs();
   requireRecentAuth(principal, nowMs);
-  if (!ctx.oauthConfig) {
+  if (!ctx.oauthConfig || ctx.sheetAdapter.isMock) {
     return makeResponse({
       ok: false,
       code: OUTCOME_CODES.RECONNECT_NEEDED,
@@ -429,6 +434,10 @@ export async function handleStartGoogleOAuth(
   const ev = evSnap.data() as EventRecord;
   await requireClubRole(ctx, principal.uid, ev.clubId, ['owner', 'admin', 'lead']);
 
+  if (ev.policy.destinationType !== 'google_sheets' || payload['confirm'] !== true || ev.rehearsal ||
+      !['draft','live'].includes(ev.lifecycle)) {
+    throw new ApiError(409, OUTCOME_CODES.INVALID_POLICY,'Choose Google Sheets in the event policy and confirm the connection first.');
+  }
   const state = randomTokenBase64Url(24);
   const { codeVerifier, codeChallenge } = generatePkcePair();
   await ctx.db.collection('oauthStates').doc(sha256Hex(state)).set({
@@ -436,6 +445,7 @@ export async function handleStartGoogleOAuth(
     clubId: ev.clubId,
     eventId: ev.eventId,
     returnOrigin,
+    revision: ev.revision,
     codeVerifierEncrypted: encryptSecret(codeVerifier, ctx.credentialKeyB64),
     used: false,
     expiresAtMs: nowMs + 10 * 60_000,
@@ -466,21 +476,26 @@ export async function handleGoogleOAuthCallback(
   const nowMs = ctx.clock.nowMs();
   if (!ctx.oauthConfig) throw new ApiError(500, OUTCOME_CODES.PROVIDER_ERROR, 'OAuth not configured.');
   const stateRef = ctx.db.collection('oauthStates').doc(sha256Hex(state));
-  const snap = await stateRef.get();
-  if (!snap.exists) throw new ApiError(400, OUTCOME_CODES.INVALID_REQUEST, 'Invalid OAuth state.');
-  const s = snap.data() as {
-    used: boolean;
-    expiresAtMs: number;
-    actorUid: string;
-    clubId: string;
-    eventId: string;
-    returnOrigin: string;
-    codeVerifierEncrypted: string;
-  };
-  if (s.used || s.expiresAtMs <= nowMs) {
-    throw new ApiError(400, OUTCOME_CODES.EXPIRED, 'OAuth state expired or already used.');
+  const s = await ctx.db.runTransaction(async tx=>{
+    const stateDoc = await tx.get(stateRef);
+    const saved = stateDoc.data() as {used:boolean;expiresAtMs:number;actorUid:string;clubId:string;eventId:string;revision:number;returnOrigin:string;codeVerifierEncrypted:string} | undefined;
+    if (!saved || saved.used || saved.expiresAtMs <= nowMs || !ctx.oauthConfig?.allowedReturnOrigins.includes(saved.returnOrigin)) {
+      throw new ApiError(400, OUTCOME_CODES.EXPIRED, 'Request expired or already used. Start again from the event.');
+    }
+    tx.update(stateRef,{used:true,codeVerifierEncrypted:null});
+    return saved;
+  });
+  const result = (status:string)=>({redirectTo:s.returnOrigin+'/organise/sheets?eventId='+encodeURIComponent(s.eventId)+'&oauth='+status});
+  if (!code) return result('cancelled');
+  await requireClubRole(ctx,s.actorUid,s.clubId,['owner','admin','lead']);
+  const eventRef = ctx.db.collection('events').doc(s.eventId);
+  const ev = (await eventRef.get()).data() as EventRecord | undefined;
+  if (!ev || ev.revision!==s.revision || ev.clubId!==s.clubId || ev.policy.destinationType!=='google_sheets' || ctx.sheetAdapter.isMock) {
+    return result('changed');
   }
-  await stateRef.update({ used: true });
+  const destinationKey = ev.clubId+'_'+ev.eventId;
+  const binding = ctx.db.collection('integrations').doc(destinationKey);
+  const old = await binding.get();
   const { decryptSecret } = await import('@kwik/worker');
   const codeVerifier = decryptSecret(s.codeVerifierEncrypted, ctx.credentialKeyB64);
   const tokens = await exchangeGoogleAuthCode({
@@ -488,21 +503,60 @@ export async function handleGoogleOAuthCallback(
     code,
     codeVerifier,
   });
-  const credRef = `cred_${randomTokenBase64Url(10)}`;
+  if (!tokens.refreshToken || !tokens.accessToken) return result('permission');
+  const response = await fetch('https://openidconnect.googleapis.com/v1/userinfo',{
+    headers:{Authorization:'Bearer '+tokens.accessToken}, signal:AbortSignal.timeout(10000)
+  });
+  if (!response.ok) return result('permission');
+  const info = await response.json() as {email?:string; email_verified?:boolean};
+  if (!info.email || info.email_verified!==true) return result('permission');
+  const email = info.email.trim().toLowerCase();
+  if (old.get('spreadsheetId') && (old.get('provider')!=='google_sheets' ||
+      email!==String(old.get('accountEmail')).toLowerCase())) return result('mismatch');
+  const credRef = 'cred_'+randomTokenBase64Url(16);
   await ctx.db.collection('providerCredentials').doc(credRef).set({
     credRef,
     ownerUid: s.actorUid,
     clubId: s.clubId,
     eventId: s.eventId,
-    accountEmail: 'verified-google-account',
+    accountEmail: email,
     encryptedRefreshToken: tokens.refreshToken
       ? encryptSecret(tokens.refreshToken, ctx.credentialKeyB64)
       : null,
     createdAtMs: nowMs,
   });
-  const completionRef = randomTokenBase64Url(8);
-  // Never pass refresh tokens or secrets in the deep link!
-  return { redirectTo: `${s.returnOrigin}/organise/sheets?oauth=connected&ref=${completionRef}&eventId=${encodeURIComponent(s.eventId)}` };
+  try {
+    const columns = buildManagedHeaders(ev.policy.extraSchemaFields);
+    const meta = old.get('spreadsheetId')
+      ? await ctx.sheetAdapter.inspectDestination({credentialRef:credRef,spreadsheetId:old.get('spreadsheetId'),sheetTabId:old.get('sheetTabId'),sheetTabTitle:old.get('sheetTabTitle')})
+      : await ctx.sheetAdapter.createSpreadsheet({credentialRef:credRef,title:'kwik — '+ev.title,tabTitle:'Attendance',headers:columns});
+    if (meta.sharingStatus!=='restricted' || meta.accountEmail.toLowerCase()!==email) {
+      throw new Error('Unverified account or sharing');
+    }
+    await ctx.db.runTransaction(async tx=>{
+      const [current,latest,member] = await Promise.all([tx.get(binding),tx.get(eventRef),tx.get(ctx.db.collection('memberships').doc(s.clubId+'_'+s.actorUid))]);
+      if (current.exists!==old.exists || (old.exists && !old.updateTime!.isEqual(current.updateTime!)) ||
+          latest.get('revision')!==s.revision || member.get('status')!=='active' ||
+          !['owner','admin','lead'].includes(member.get('role')) ||
+          (member.get('effectiveUntilMs') && member.get('effectiveUntilMs')<=ctx.clock.nowMs())) throw new Error('Event or owner changed');
+      tx.set(binding,{
+        destinationKey,clubId:s.clubId,eventId:s.eventId,provider:'google_sheets',isMock:false,
+        credentialRef:credRef,accountEmail:email,spreadsheetId:meta.spreadsheetId,spreadsheetTitle:meta.spreadsheetTitle,
+        sheetTabId:meta.sheetTabId,sheetTabTitle:meta.sheetTabTitle,sharingStatus:meta.sharingStatus,
+        status:'connected',destinationRevision:ev.destinationRevision,nextRowPointer:old.get('nextRowPointer') ?? 2,
+        columns:old.get('columns') ?? columns,extraSchemaFields:old.get('extraSchemaFields') ?? ev.policy.extraSchemaFields ?? [],
+        allowCsvDownload:ev.policy.allowCsvDownload,lastVerifiedAtMs:nowMs,lastWriteAtMs:old.get('lastWriteAtMs') ?? null,
+        lastErrorCode:null,updatedAtMs:nowMs,
+      });
+      if (old.get('provider')==='google_sheets' && old.get('credentialRef')) tx.delete(ctx.db.collection('providerCredentials').doc(old.get('credentialRef')));
+    });
+    return result('connected');
+  } catch {
+    // Check for an acknowledged write lost in transit before removing an unused credential.
+    if ((await binding.get()).get('credentialRef')===credRef) return result('connected');
+    await ctx.db.collection('providerCredentials').doc(credRef).delete();
+    return result('failed');
+  }
 }
 
 export async function handleRetryDelivery(
@@ -614,11 +668,14 @@ export async function handleRebuildManagedTab(
     });
   }
 
+  const verified = await ctx.sheetAdapter.inspectDestination(integration);
+  if (verified.sharingStatus!=='restricted' || (integration.expectedAccountEmail && verified.accountEmail.toLowerCase()!==integration.expectedAccountEmail.toLowerCase()))
+    throw new ApiError(409,OUTCOME_CODES.PUBLIC_SHARING_BLOCKED,'Verify the owner and restrict sharing before rebuilding.');
   const tab = await ctx.sheetAdapter.createTabRaw({
     credentialRef: integration.credentialRef,
     spreadsheetId: integration.spreadsheetId,
     tabTitle: `Attendance rebuilt ${formatIsoWithOffset(nowMs, ev.timezone).slice(0, 10)}`,
-    headers: FULL_MANAGED_HEADERS,
+    headers: integration.headers.length ? integration.headers : FULL_MANAGED_HEADERS,
   });
 
   let rowIdx = 2;
@@ -631,7 +688,7 @@ export async function handleRebuildManagedTab(
       attendanceStatus: r.attendanceStatus,
       localRowRef: r.localRowRef,
       revision: r.currentRevision,
-      includeExtended: true,
+      includeExtended: true, extraSchemaFields:integration.extraSchemaFields,
     });
     await ctx.sheetAdapter.writeRowRaw({
       credentialRef: integration.credentialRef,
@@ -701,21 +758,22 @@ export async function handleReconnectDestination(
   const d = intSnap.data() as Record<string, unknown>;
 
   // D02: Verify account matches authorised destination before resuming exports!
-  if (ctx.localSink && d['spreadsheetId']) {
-    const meta = await ctx.localSink.inspectDestination({
+  if (!d['spreadsheetId'] || d['provider']!==ctx.sheetAdapter.mode) throw new ApiError(409,OUTCOME_CODES.RECONNECT_NEEDED,'Select the original destination.');
+  {
+    const meta = await ctx.sheetAdapter.inspectDestination({
       credentialRef: String(d['credentialRef']),
       spreadsheetId: String(d['spreadsheetId']),
       sheetTabId: Number(d['sheetTabId']),
       sheetTabTitle: String(d['sheetTabTitle']),
     });
-    if (accountEmail && meta.accountEmail.toLowerCase() !== accountEmail.toLowerCase()) {
+    if (meta.accountEmail.toLowerCase()!==String(d['accountEmail']).toLowerCase() || (accountEmail && meta.accountEmail.toLowerCase() !== accountEmail.toLowerCase())) {
       throw new ApiError(
         403,
         OUTCOME_CODES.RECONNECT_NEEDED,
         `Account mismatch: expected ${meta.accountEmail}, got ${accountEmail}. No queued data moved.`
       );
     }
-    if (meta.sharingStatus === 'public_warning') {
+    if (meta.sharingStatus !== 'restricted') {
       throw new ApiError(
         409,
         OUTCOME_CODES.PUBLIC_SHARING_BLOCKED,
@@ -812,7 +870,7 @@ export async function handleGetIntegrationStatus(
     serverTimeMs: nowMs,
     message: 'Destination status loaded.',
     data: {
-      integration: intSnap.exists ? intSnap.data() : null,
+      integration: intSnap.exists ? { ...intSnap.data(), credentialRef:undefined } : null,
       pendingJobsCount: pendingJobs.length,
       failedJobsCount: failedJobs.length,
       oldestPendingAtMs:

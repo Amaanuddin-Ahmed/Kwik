@@ -1,3 +1,7 @@
+import { ClubOffice } from './ClubOffice.js';
+import { EventBuilder } from './EventBuilder.js';
+import { GateCamera } from './GateCamera.js';
+import { CLIENT_ENV } from '../lib/client.js';
 import React, { useEffect, useState } from 'react';
 import {
   getScannerPresentationHint,
@@ -41,9 +45,21 @@ export function OrganiseWorkspaceView({
   scannerProjections: ScannerOutcomeProjection[];
   onRefresh: () => Promise<void>;
 }) {
-  const [tab, setTab] = useState<OrgTab>(memberships.length > 0 ? 'control' : 'scanner');
-  const [selectedClubId, setSelectedClubId] = useState<string>(clubs[0]?.clubId ?? '');
-  const [selectedEventId, setSelectedEventId] = useState<string>('');
+  const mock=CLIENT_ENV.sheetAdapter==='local_test_sink';
+  const callback=new URLSearchParams(location.search);
+  const returnEvent=Object.values(eventsByClub).flat().find(e=>e.eventId===callback.get('eventId'));
+  const [tab, setTab] = useState<OrgTab>(location.pathname==='/organise/sheets' && memberships.length ? 'sheets' : memberships.length > 0 ? 'control' : 'scanner');
+  const [selectedClubId, setSelectedClubId] = useState<string>(returnEvent?.clubId ?? clubs[0]?.clubId ?? '');
+  const [selectedEventId, setSelectedEventId] = useState<string>(returnEvent?.eventId ?? '');
+  const requestVersion=React.useRef(0);
+  const [slot,setSlot]=useState('');
+  const [door,setDoor]=useState('');
+  const [accepted,setAccepted]=useState(false);
+  const [reviewed,setReviewed]=useState(false);
+  const [scanKey,setScanKey]=useState('');
+  const [scanning,setScanning]=useState(false);
+  const [uncertain,setUncertain]=useState('');
+  const lock=React.useRef(false);
   const [inviteCode, setInviteCode] = useState('');
   const [msg, setMsg] = useState<{ tone: 'success' | 'waiting' | 'blocked'; text: string } | null>(null);
 
@@ -57,19 +73,19 @@ export function OrganiseWorkspaceView({
   const [reconcileResult, setReconcileResult] = useState<ReconciliationSummary | null>(null);
 
   // Scanner state
-  const activeAssignment = assignments.find((a) => a.status === 'active') ?? null;
+  const lanes=assignments.filter(a=>a.status==='active').flatMap(a=>a.sessionIds.map(id=>({a,id,key:a.assignmentId+'_'+id})));
+  const current=lanes.find(l=>l.key===scanKey) ?? lanes[0];
+  const activeAssignment=current?.a;
+  const results=scannerProjections.filter(p=>p.sessionId===current?.id && p.gateId===activeAssignment?.gateId);
   const [scanInput, setScanInput] = useState('');
   const [scanMode, setScanMode] = useState<'entry' | 'exit'>('entry');
   const [lastOutcome, setLastOutcome] = useState<{ code: OutcomeCode; message: string; receiptSuffix?: string; phrase?: string } | null>(null);
   const [debounce] = useState(() => new ScannerDebounceController());
 
   // Event creator
-  const [newTitle, setNewTitle] = useState('');
-  const [newTemplate, setNewTemplate] = useState('registered_workshop');
-  const [newVenue, setNewVenue] = useState('Auditorium');
   const [newClubName, setNewClubName] = useState('');
   const [inviteOut, setInviteOut] = useState<{ shortCode: string; inviteId: string } | null>(null);
-  const [csvRoster, setCsvRoster] = useState('registration_ref,name,email,roll_number,institution_key\nREG-01,Asha Rao,asha@example.invalid,0017/CS,lakeside\nREG-02,Ravi Teja,ravi.cert@example.invalid,0042,meridian');
+  const [csvRoster, setCsvRoster] = useState('registration_ref,name,email,roll_number,institution_key');
   const [guestName, setGuestName] = useState('');
 
   useEffect(() => {
@@ -85,9 +101,17 @@ export function OrganiseWorkspaceView({
   const selectedMembership = memberships.find((m) => m.clubId === selectedClubId) ?? null;
   const isLeadRole = selectedMembership?.role === 'owner' || selectedMembership?.role === 'admin' || selectedMembership?.role === 'lead';
 
+  const selectedEvent=clubEvents.find(e=>e.eventId===selectedEventId);
+  const chosen=sessions.find(s=>s.sessionId===slot) ?? sessions[0];
+  const gate=chosen?.gates.find(g=>g.gateId===door) ?? chosen?.gates[0];
+  const activeId=React.useRef(selectedEventId);
+  activeId.current=selectedEventId;
   async function loadEventDetails(eventId: string) {
-    if (!eventId) return;
+    if (!eventId || activeId.current!==eventId) return;
+    const version=++requestVersion.current;
+    try {
     const rep = await apiGet<{ report: EventReport }>(`/v1/events/${eventId}/report`);
+    if (version!==requestVersion.current) return;
     if (rep.ok && rep.data?.report) setReport(rep.data.report);
 
     if (isLeadRole) {
@@ -95,41 +119,59 @@ export function OrganiseWorkspaceView({
         apiGet<{ assignments: AssignmentRecord[]; sessions: SessionRecord[] }>(`/v1/events/${eventId}/staff`),
         apiGet<{ cases: CaseRecord[] }>(`/v1/events/${eventId}/cases`),
         apiGet<{ integration: Record<string, unknown> | null; pendingJobsCount: number; failedJobsCount: number }>(`/v1/events/${eventId}/integration`),
-        apiGet<{ spreadsheets: typeof sinks }>('/v1/dev/sinks'),
+        mock ? apiGet<{ spreadsheets: typeof sinks }>('/v1/dev/sinks?eventId='+encodeURIComponent(eventId)) : Promise.resolve(null),
       ]);
+      if (version!==requestVersion.current) return;
       if (st.ok && st.data) {
         setStaff(st.data.assignments);
         setSessions(st.data.sessions);
       }
       if (cs.ok && cs.data) setCases(cs.data.cases);
-      if (ig.ok && ig.data) setIntegration(ig.data.integration ? { ...ig.data.integration, pendingJobsCount: ig.data.pendingJobsCount, failedJobsCount: ig.data.failedJobsCount } : null);
-      if (sk.ok && sk.data) setSinks(sk.data.spreadsheets);
+      if (ig.ok && ig.data) setIntegration(ig.data.integration?.['spreadsheetId'] ? { ...ig.data.integration, pendingJobsCount: ig.data.pendingJobsCount, failedJobsCount: ig.data.failedJobsCount } : null);
+      setSinks(sk?.ok && sk.data ? sk.data.spreadsheets : []);
     }
+    } catch {if(version===requestVersion.current)setMsg({tone:'blocked',text:'Unable to refresh event details. Reconnect and try again.'});}
   }
+
+  useEffect(()=>{
+    ++requestVersion.current;
+    setReport(null);setStaff([]);setCases([]);setSessions([]);setIntegration(null);setSinks([]);setReconcileResult(null);
+    setInviteOut(null);setSlot('');setDoor('');setAccepted(false);setReviewed(false);setGuestName('');
+    setCsvRoster('registration_ref,name,email,roll_number,institution_key');
+  },[selectedEventId,selectedClubId]);
+  useEffect(()=>{
+    if (callback.get('oauth')) {
+      if(callback.get('oauth')!=='connected') setMsg({tone:'blocked',text:'Connection did not finish. Verify your account and spreadsheet permissions, then retry.'});
+      history.replaceState(null,'',location.pathname);
+    }
+  },[]);
 
   useEffect(() => {
     if (selectedEventId) void loadEventDetails(selectedEventId);
   }, [selectedEventId, tab, selectedMembership?.role]);
 
-  async function handleScanSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    if (!activeAssignment) return;
+  async function scan(value:string) {
+    if(!activeAssignment || lock.current || uncertain || !current) return;
+    const operationId=newOperationId('scn');
     debounce.rearm(false);
-    const check = debounce.evaluateFrame([scanInput], Date.now());
+    const check = debounce.evaluateFrame([value], Date.now());
     if (check.action === 'reject_invalid' || check.action === 'multi_code_warning') {
       setLastOutcome({ code: OUTCOME_CODES.INVALID_CODE, message: check.reason ?? 'This code cannot be used here.' });
       return;
     }
+    if(check.action!=='accept')return;
+    lock.current=true;setScanning(true);
+    try {
     const res = await apiCommand<{ receiptSuffix?: string; matchingPhrase?: string; sessionName?: string }>(
       'submitScan',
       {
-        qrPayload: scanInput.trim(),
+        qrPayload: value.trim(),
         assignmentId: activeAssignment.assignmentId,
-        sessionId: activeAssignment.sessionIds[0] ?? '',
+        sessionId: current.id,
         gateId: activeAssignment.gateId,
         action: scanMode,
       },
-      { operationId: newOperationId('scn'), deviceId: activeAssignment.deviceId }
+      { operationId, deviceId: activeAssignment.deviceId }
     );
     setLastOutcome({
       code: res.code,
@@ -137,7 +179,10 @@ export function OrganiseWorkspaceView({
       receiptSuffix: res.data?.receiptSuffix,
       phrase: res.data?.matchingPhrase,
     });
-    setScanInput('');
+    } catch {
+      setUncertain(operationId);
+      setLastOutcome({code:OUTCOME_CODES.OUTCOME_UNKNOWN,message:'Check the original scan before continuing.'});
+    } finally {lock.current=false;setScanning(false);setScanInput('');}
   }
 
   return (
@@ -207,6 +252,27 @@ export function OrganiseWorkspaceView({
             </div>
           )}
 
+          {selectedEvent?.lifecycle==='live' && <div className="row-wrap">
+            <a className="btn btn-secondary" href={'/events/'+selectedEvent.eventCode}>View invitation</a>
+            <button className="btn btn-quiet" onClick={async()=>{
+              const url=location.origin+'/events/'+selectedEvent.eventCode;
+              try {await navigator.clipboard.writeText(url);setMsg({tone:'success',text:'Invitation link copied.'});}
+              catch{setMsg({tone:'waiting',text:url});}
+            }}>Copy invitation</button>
+            {isLeadRole && report?.eventId===selectedEvent.eventId && <details>
+              <summary>Close event</summary>
+              <p>{report.counts.confirmedDistinctPeople} confirmed · {report.counts.pendingApprovals} waiting · {report.counts.exportPending} exports pending</p>
+              <p>New entry stops for every session. Prior requests and eligible offline scans can still settle. This cannot be undone.</p>
+              <button className="btn btn-danger" onClick={async()=>{
+                if(!window.confirm('Stop new entry for '+selectedEvent.title+'?'))return;
+                try {
+                  const r=await apiCommand('closeEvent',{eventId:selectedEvent.eventId,revision:selectedEvent.revision,acknowledge:true});
+                  setMsg({tone:r.ok?'success':'blocked',text:r.message});
+                  await onRefresh();await loadEventDetails(selectedEvent.eventId);
+                } catch {setMsg({tone:'blocked',text:'Refresh to confirm whether entry closed.'});}
+              }}>Confirm and stop new entry</button>
+            </details>}
+          </div>}
           {report ? (
             <>
               {report.roleScope === 'reviewer_aggregate' && (
@@ -223,6 +289,7 @@ export function OrganiseWorkspaceView({
               <div className="metrics-grid">
                 <CountStat label="Confirmed people" value={report.counts.confirmedDistinctPeople} hero />
                 <CountStat label="Session entries" value={report.counts.sessionEntries} />
+                <CountStat label="Eligible for certificates" value={report.certificateEligibleCount??0} note={report.isProvisional?'Provisional count':'By confirmed sessions'}/>
                 <CountStat label="Pending approval" value={report.counts.pendingApprovals} />
                 <CountStat label="Duplicates" value={report.counts.duplicates} />
                 <CountStat label="Unresolved cases" value={report.counts.unresolvedReviews} />
@@ -231,6 +298,16 @@ export function OrganiseWorkspaceView({
                 <CountStat label="Last reported offline" value={report.counts.lastReportedOfflinePending} note="Not a live total" />
               </div>
 
+              {report.roleScope==='lead' && !!report.devices?.length && <details className="surface-block stack-8">
+                <summary>Device reconciliation · {report.devices.filter(d=>d.missingCloseout).length} awaiting closeout</summary>
+                <p>Counts reflect the last contact. A device can hold new scans after it disconnects.</p>
+                {report.devices.map(d=><div className="list-row" key={d.assignmentId}>
+                  <div><strong>{d.operatorDisplayName} · {d.gateLabel}</strong>
+                    <div className="support-text">{d.shiftLabel} · {d.lastContactAtMs?new Date(d.lastContactAtMs).toLocaleString():'No contact yet'} · {d.lastPendingCount} last reported pending</div>
+                  </div>
+                  <span>{d.lostFlagged?'Lost device':d.missingCloseout?'Check device':d.status}</span>
+                </div>)}
+              </details>}
               {report.isProvisional && (
                 <StatusBanner
                   tone="waiting"
@@ -327,6 +404,9 @@ export function OrganiseWorkspaceView({
             </div>
           ) : (
             <div className="scanner-shell">
+              <select aria-label="Shift and session" className="field-select" disabled={scanning||!!uncertain} value={current?.key} onChange={e=>{setScanKey(e.target.value);setScanInput('');setLastOutcome(null);}}>
+                {lanes.map(l=><option key={l.key} value={l.key}>{l.a.eventTitle} · {l.a.gateLabel} · {l.id}</option>)}
+              </select>
               <div className="scanner-strip">
                 <div>
                   <div style={{ fontWeight: 700 }}>{activeAssignment.eventTitle}</div>
@@ -340,7 +420,15 @@ export function OrganiseWorkspaceView({
                 </div>
               </div>
               <div className="scanner-body">
-                <form onSubmit={handleScanSubmit} className="stack-12">
+                {!scanning&&!uncertain && <GateCamera key={current?.key+scanMode} onRead={value=>void scan(value)}/>}
+                {uncertain && <button type="button" className="btn btn-secondary" onClick={async()=>{
+                  try {
+                    const r=await apiGet<{receiptSuffix?:string;matchingPhrase?:string}>('/v1/attempts/'+uncertain);
+                    if(r.data){setLastOutcome({code:r.code,message:r.message,receiptSuffix:r.data.receiptSuffix,phrase:r.data.matchingPhrase});setUncertain('');}
+                    else setMsg({tone:'waiting',text:'No result yet. Check again or refer to the lead.'});
+                  }catch{setMsg({tone:'waiting',text:'Connection unavailable. Try again.'});}
+                }}>Check original scan</button>}
+                <form onSubmit={e=>{e.preventDefault();void scan(scanInput);}} className="stack-12">
                   <label htmlFor="scanner-token-input" style={{ fontSize: 14, color: 'var(--kwik-scanner-ink)' }}>
                     Paste or scan an opaque kwik QR payload (`kwik:v1:…`)
                   </label>
@@ -353,7 +441,7 @@ export function OrganiseWorkspaceView({
                     spellCheck={false}
                     style={{ background: '#18221E', color: '#F4F6F2', borderColor: '#3A4D45' }}
                   />
-                  <button type="submit" className="btn btn-primary">Submit scan</button>
+                  <button type="submit" disabled={scanning||!!uncertain||!scanInput.trim()} className="btn btn-primary">Submit scan</button>
                 </form>
 
                 {lastOutcome && (() => {
@@ -371,15 +459,15 @@ export function OrganiseWorkspaceView({
 
                 <div style={{ borderTop: '1px solid #2A3631', paddingTop: 12 }}>
                   <div style={{ fontSize: 13, color: 'var(--kwik-scanner-muted)', marginBottom: 8 }}>
-                    Your lane outcomes (never shows student contact details)
+                    Earlier scans · match each phrase before admitting anyone
                   </div>
-                  {scannerProjections.length === 0 ? (
+                  {results.length === 0 ? (
                     <div style={{ fontSize: 14, color: 'var(--kwik-scanner-muted)' }}>No scans yet on this shift.</div>
                   ) : (
-                    scannerProjections.slice(0, 6).map((p) => {
+                    [...results.filter(p=>p.status==='pending'),...results.filter(p=>p.status!=='pending').slice(0,6)].map((p) => {
                       const h = getScannerPresentationHint(p.code);
                       return (
-                        <div key={p.operationId} style={{ padding: '8px 0', borderBottom: '1px solid #24302B', display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 14 }}>
+                        <div key={p.operationId} data-scan-status={p.status} style={{ padding: '8px 0', borderBottom: '1px solid #24302B', display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 14 }}>
                           <span>{p.matchingPhrase} · {h.heading}</span>
                           <span className="tabular">{p.receiptSuffix ?? p.status}</span>
                         </div>
@@ -410,18 +498,30 @@ export function OrganiseWorkspaceView({
         <div className="grid-2">
           <div className="surface-block stack-12">
             <h2>Volunteer invites & active shifts</h2>
+            <label>Session for invites, guest entry and roster
+              <select className="field-select" value={chosen?.sessionId??''} onChange={e=>{setSlot(e.target.value);setDoor('');setInviteOut(null);setReviewed(false);setAccepted(false);}}>
+                {sessions.map(s=><option key={s.sessionId} value={s.sessionId}>{s.name} · {s.status}</option>)}
+              </select>
+            </label>
+            <label>Gate
+              <select className="field-select" value={gate?.gateId??''} onChange={e=>{setDoor(e.target.value);setInviteOut(null);}}>
+                {chosen?.gates.map(g=><option key={g.gateId} value={g.gateId}>{g.label}</option>)}
+              </select>
+            </label>
             <button
               type="button"
               className="btn btn-primary btn-sm"
+              disabled={!gate || chosen?.status==='cancelled'}
               onClick={async () => {
-                if (!selectedEventId || sessions.length === 0) return;
+                if (!selectedEventId || !chosen || !gate) return;
                 const res = await apiCommand<{ shortCode: string; inviteId: string }>('createInvite', {
                   eventId: selectedEventId,
-                  sessionIds: [sessions[0]!.sessionId],
-                  gateId: sessions[0]!.gates[0]?.gateId ?? 'west',
-                  gateLabel: sessions[0]!.gates[0]?.label ?? 'West Hall door',
+                  sessionIds: [chosen.sessionId],
+                  gateId: gate.gateId,
+                  gateLabel: gate.label,
                   shiftLabel: 'Door shift',
                 });
+                if (!res.ok) setMsg({tone:'blocked',text:res.message});
                 if (res.ok && res.data) {
                   setInviteOut(res.data);
                   setMsg({ tone: 'success', text: `Created one-use invite code ${res.data.shortCode}.` });
@@ -463,11 +563,21 @@ export function OrganiseWorkspaceView({
                 {sessions.map((ses) => (
                   <div key={ses.sessionId} className="row-between">
                     <span className="support-text"><strong>{ses.name}</strong> · {ses.status}</span>
+                    {selectedEvent?.policy.waitlistEnabled && !['closed','cancelled'].includes(ses.status) && (
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={async ()=>{
+                        if(!window.confirm('Offer the next waiting student up to 15 minutes to claim a seat?'))return;
+                        try{
+                          const r=await apiCommand('manageWaitlist',{action:'offer',eventId:selectedEventId,sessionId:ses.sessionId});
+                          setMsg({tone:r.ok?'waiting':'blocked',text:r.message});
+                        }catch{setMsg({tone:'blocked',text:'Connection lost. Check the waitlist before retrying.'});}
+                      }}>Offer next seat</button>
+                    )}
                     {ses.status !== 'cancelled' && (
                       <button
                         type="button"
                         className="btn btn-quiet btn-sm"
                         onClick={async () => {
+                          if(!window.confirm('Cancel this session and revoke prepared passes?'))return;
                           const r = await apiCommand('cancelSession', { sessionId: ses.sessionId, reason: 'Session cancelled by lead.' });
                           setMsg({ tone: r.ok ? 'waiting' : 'blocked', text: r.message });
                           await loadEventDetails(selectedEventId);
@@ -483,6 +593,7 @@ export function OrganiseWorkspaceView({
           </div>
 
           <div className="stack-16">
+            <ClubOffice key={selectedClubId} clubId={selectedClubId} role={selectedMembership.role}/>
             <div className="surface-block stack-12">
               <h2>Assisted desk entry (no phone)</h2>
               <p className="support-text" style={{ marginBottom: 0 }}>Records minimal event-only entry in lead review. Never creates a fake profile.</p>
@@ -492,10 +603,10 @@ export function OrganiseWorkspaceView({
                 type="button"
                 className="btn btn-secondary btn-sm"
                 onClick={async () => {
-                  if (!sessions[0] || !guestName.trim()) return;
-                  const res = await apiCommand('recordAssistedArrival', { eventId: selectedEventId, sessionId: sessions[0].sessionId, guestName });
+                  if (!chosen || !guestName.trim() || !window.confirm('The guest heard the notice and agreed to share their name for this event?')) return;
+                  const res = await apiCommand('recordAssistedArrival', { eventId: selectedEventId, sessionId: chosen.sessionId, guestName });
                   setMsg({ tone: res.ok ? 'success' : 'blocked', text: res.message });
-                  setGuestName('');
+                  if(res.ok) setGuestName('');
                   await loadEventDetails(selectedEventId);
                 }}
               >
@@ -506,14 +617,16 @@ export function OrganiseWorkspaceView({
             <div className="surface-block stack-12">
               <h2>Import optional roster CSV</h2>
               <label htmlFor="roster-csv" className="field-label">CSV content (no extra columns, leading zeros preserved)</label>
-              <textarea id="roster-csv" className="field-textarea" value={csvRoster} onChange={(e) => setCsvRoster(e.target.value)} />
+              <textarea id="roster-csv" className="field-textarea" value={csvRoster} onChange={(e) => {setCsvRoster(e.target.value);setReviewed(false);setAccepted(false);}} />
+              <label className="checkbox-row"><input type="checkbox" checked={accepted} onChange={e=>setAccepted(e.target.checked)}/>I have permission to import these registrations.</label>
               <div className="row-wrap">
                 <button
                   type="button"
                   className="btn btn-secondary btn-sm"
                   onClick={async () => {
-                    if (!sessions[0]) return;
-                    const res = await apiCommand('importRoster', { eventId: selectedEventId, sessionId: sessions[0].sessionId, csv: csvRoster, previewOnly: true });
+                    if (!chosen) return;
+                    const res = await apiCommand('importRoster', { eventId: selectedEventId, sessionId: chosen.sessionId, csv: csvRoster, previewOnly: true });
+                    setReviewed(res.ok);
                     setMsg({ tone: res.ok ? 'waiting' : 'blocked', text: res.message });
                   }}
                 >
@@ -522,9 +635,10 @@ export function OrganiseWorkspaceView({
                 <button
                   type="button"
                   className="btn btn-primary btn-sm"
+                  disabled={!accepted || !reviewed || !chosen}
                   onClick={async () => {
-                    if (!sessions[0]) return;
-                    const res = await apiCommand('importRoster', { eventId: selectedEventId, sessionId: sessions[0].sessionId, csv: csvRoster, basisConfirmed: true });
+                    if (!chosen) return;
+                    const res = await apiCommand('importRoster', { eventId: selectedEventId, sessionId: chosen.sessionId, csv: csvRoster, basisConfirmed: accepted });
                     setMsg({ tone: res.ok ? 'success' : 'blocked', text: res.message });
                   }}
                 >
@@ -569,12 +683,9 @@ export function OrganiseWorkspaceView({
       {/* O08 Sheets & Local Test Sink */}
       {tab === 'sheets' && isLeadRole && (
         <div className="stack-16">
-          <StatusBanner
-            tone="waiting"
-            icon="warning"
-            heading="Local test sink active (NOT real Google Sheets)"
-            body="Real Google OAuth credentials are not configured locally. The durable outbox worker, rowMap reservation, timeout recovery, and reconciliation run against this isolated local test sink."
-          />
+          {mock && <StatusBanner tone="waiting" icon="warning" heading="Local test register" body="Changes stay in the demo. No rows are sent to Google."/>}
+          <p>{selectedEvent?.title ?? 'Select an event in the control room.'}</p>
+          {integration && <p>Account · {String(integration['accountEmail']??'Unlinked')} · {String(integration['spreadsheetTitle']??'')} / {String(integration['sheetTabTitle']??'')}</p>}
 
           <div className="surface-block stack-12">
             <h2>Destination status & recovery</h2>
@@ -582,21 +693,31 @@ export function OrganiseWorkspaceView({
               Status: <strong>{String(integration?.['status'] ?? 'local_only')}</strong> · Sharing: <strong>{String(integration?.['sharingStatus'] ?? 'unknown')}</strong> · Pending jobs: <strong className="tabular">{String(integration?.['pendingJobsCount'] ?? 0)}</strong>
             </div>
             <div className="row-wrap">
-              <button type="button" className="btn btn-primary btn-sm" onClick={async () => { const r = await apiCommand('retryDelivery', { eventId: selectedEventId }); setMsg({ tone: r.ok ? 'success' : 'blocked', text: r.message }); await loadEventDetails(selectedEventId); }}>
+              {integration && <><button type="button" className="btn btn-primary btn-sm" onClick={async () => { const r = await apiCommand('retryDelivery', { eventId: selectedEventId }); setMsg({ tone: r.ok ? 'success' : 'blocked', text: r.message }); await loadEventDetails(selectedEventId); }}>
                 <Icon name="refresh" size={16} /> Process / retry export queue
               </button>
               <button type="button" className="btn btn-secondary btn-sm" onClick={async () => { const r = await apiCommand<{ summary: ReconciliationSummary }>('reconcileExport', { eventId: selectedEventId }); if (r.data?.summary) setReconcileResult(r.data.summary); setMsg({ tone: r.ok ? 'waiting' : 'blocked', text: r.message }); await loadEventDetails(selectedEventId); }}>
                 Reconcile sheet
               </button>
-              <button type="button" className="btn btn-secondary btn-sm" onClick={async () => { const r = await apiCommand('rebuildManagedTab', { eventId: selectedEventId, confirm: true }); setMsg({ tone: r.ok ? 'success' : 'blocked', text: r.message }); await loadEventDetails(selectedEventId); }}>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={async () => { const check=await apiCommand('rebuildManagedTab',{eventId:selectedEventId,confirm:false}); if(!check.ok){setMsg({tone:'blocked',text:check.message});return;} if(!window.confirm(check.message+' Create a new tab?'))return; const r = await apiCommand('rebuildManagedTab', { eventId: selectedEventId, confirm: true }); setMsg({ tone: r.ok ? 'success' : 'blocked', text: r.message }); await loadEventDetails(selectedEventId); }}>
                 Rebuild clean tab
-              </button>
-              <button type="button" className="btn btn-quiet btn-sm" onClick={async () => { const r = await apiCommand('startGoogleOAuth', { eventId: selectedEventId, returnOrigin: window.location.origin }); setMsg({ tone: r.ok ? 'success' : 'waiting', text: r.message }); }}>
-                Connect real Google account…
-              </button>
+              </button></>}
+              {mock ? !integration && <button className="btn btn-secondary" disabled={!selectedEventId} onClick={async()=>{
+                const r=await apiCommand('connectDestination',{eventId:selectedEventId,provider:'local_test_sink'});
+                setMsg({tone:r.ok?'success':'blocked',text:r.message});await loadEventDetails(selectedEventId);
+              }}>Connect test register</button> : selectedEvent?.policy.destinationType==='google_sheets' ?
+                <button className="btn btn-primary" onClick={async()=>{
+                  if (!window.confirm(integration?'Reconnect the original Google account for this event?':'Create a restricted attendance sheet for this event in your Google Drive?'))return;
+                  try {
+                    const r=await apiCommand<{authUrl:string}>('startGoogleOAuth',{eventId:selectedEventId,returnOrigin:location.origin,confirm:true});
+                    if(r.ok && r.data && new URL(r.data.authUrl).origin==='https://accounts.google.com')location.assign(r.data.authUrl);
+                    else setMsg({tone:'blocked',text:r.message});
+                  }catch{setMsg({tone:'blocked',text:'Could not start the connection. Retry when online.'});}
+                }}>{integration?'Reconnect Google':'Connect Google Sheets'}</button> :
+                <p>This event has no Google destination in its sharing policy.</p>}
             </div>
 
-            {integration && typeof integration['spreadsheetId'] === 'string' && (
+            {mock && integration && typeof integration['spreadsheetId'] === 'string' && (
               <div className="row-wrap" style={{ borderTop: '1px solid var(--kwik-border)', paddingTop: 12 }}>
                 <span className="muted-text">Simulate fault (demo only):</span>
                 {(['timeout_after_write', 'rate_limit', 'revoke', 'restore_grant', 'make_public', 'make_restricted', 'swap_rows', 'corrupt_headers'] as const).map((k) => (
@@ -661,45 +782,10 @@ export function OrganiseWorkspaceView({
       {/* O01 / O02 Events & Create */}
       {tab === 'workspace' && (
         <div className="grid-2">
-          <div className="surface-block stack-12">
-            <h2>Create event</h2>
-            <label htmlFor="ev-title" className="field-label">Event title</label>
-            <input id="ev-title" className="field-input" value={newTitle} onChange={(e) => setNewTitle(e.target.value)} placeholder="Cloud Study Jam…" />
-            <label htmlFor="ev-venue" className="field-label">Venue</label>
-            <input id="ev-venue" className="field-input" value={newVenue} onChange={(e) => setNewVenue(e.target.value)} />
-            <label htmlFor="ev-tpl" className="field-label">Template</label>
-            <select id="ev-tpl" className="field-select" value={newTemplate} onChange={(e) => setNewTemplate(e.target.value)}>
-              <option value="open_talk">Open talk (name only, offline provisional)</option>
-              <option value="registered_workshop">Registered workshop (name + optional email)</option>
-              <option value="lab">Restricted lab (30-seat hard cap, online only)</option>
-              <option value="festival">Festival</option>
-              <option value="hackathon_team">Hackathon / team event</option>
-            </select>
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={!selectedClubId || !newTitle.trim()}
-              onClick={async () => {
-                const res = await apiCommand<{ event: EventRecord }>('createEvent', {
-                  clubId: selectedClubId,
-                  title: newTitle,
-                  venue: newVenue,
-                  template: newTemplate,
-                });
-                if (res.ok && res.data?.event) {
-                  const pub = await apiCommand('publishPolicy', { eventId: res.data.event.eventId });
-                  setMsg({ tone: pub.ok ? 'success' : 'blocked', text: pub.message });
-                  setNewTitle('');
-                  await onRefresh();
-                } else {
-                  setMsg({ tone: 'blocked', text: res.message });
-                }
-              }}
-            >
-              Create & publish event
-            </button>
-          </div>
-
+          {isLeadRole && <EventBuilder key={selectedClubId} clubId={selectedClubId} onPublished={async event=>{
+            await onRefresh();setSelectedEventId(event.eventId);setTab('control');
+            setMsg({tone:'success',text:'Published '+event.title+' · '+event.eventCode});
+          }}/>}
           <div className="surface-block stack-12">
             <h2>Create independent club</h2>
             <p className="support-text" style={{ marginBottom: 0 }}>Starts as unverified student-run with restricted data collection.</p>

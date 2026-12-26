@@ -122,13 +122,12 @@ export async function handleBootstrapAccount(
   const opRef = ctx.db.collection('identityOperations').doc(`boot_${principal.uid}`);
 
   // Authoritative check against Firebase Auth (never trust client-asserted verification flags)
-  let authVerified = principal.emailVerified;
-  try {
-    const authUser = await ctx.auth.getUser(principal.uid);
-    authVerified = Boolean(authUser.emailVerified);
-  } catch {
-    // keep decoded token flag in unit-mock edge cases
+  const authUser = await ctx.auth.getUser(principal.uid);
+  const providerEmail = normaliseEmailForIdentity(authUser.email ?? '');
+  if (!providerEmail.ok || providerEmail.canonical !== norm.canonical) {
+    throw new ApiError(401, OUTCOME_CODES.UNAUTHENTICATED, 'Sign in again with your current email.');
   }
+  const authVerified = Boolean(authUser.emailVerified);
 
   const outcome = await ctx.db.runTransaction(async (tx) => {
     const [claimSnap, accSnap, profSnap] = await Promise.all([
@@ -136,6 +135,15 @@ export async function handleBootstrapAccount(
       tx.get(accRef),
       tx.get(ctx.db.collection('profiles').doc(principal.uid)),
     ]);
+
+    const oldDigest = accSnap.data()?.['emailClaimDigest'];
+    if (oldDigest && oldDigest !== emailDigest && authVerified) {
+      const previous = ctx.db.collection('emailClaims').doc(String(oldDigest));
+      const old = await tx.get(previous);
+      if (old.data()?.['ownerUid'] === principal.uid && (!claimSnap.exists || claimSnap.data()?.['ownerUid'] === principal.uid)) {
+        tx.update(previous, { status: 'retired', retiredAtMs: nowMs, updatedAtMs: nowMs });
+      }
+    }
 
     if (claimSnap.exists) {
       const ownerUid = String(claimSnap.data()?.['ownerUid'] ?? '');
@@ -232,9 +240,7 @@ export async function handleBootstrapAccount(
   }
 
   // Register device session safely (A7)
-  const sessionId = typeof payload['sessionId'] === 'string' && payload['sessionId'].trim()
-    ? payload['sessionId'].trim()
-    : `ses_${randomTokenBase64Url(8)}`;
+  const sessionId = principal.sessionId ?? `ses_${randomTokenBase64Url(16)}`;
   const deviceLabel = String(payload['deviceLabel'] ?? 'Browser / phone session').slice(0, 80);
   const isEphemeral = Boolean(payload['isEphemeral']);
   await ctx.db.collection('sessionRegistry').doc(principal.uid).collection('sessions').doc(sessionId).set(
@@ -412,7 +418,8 @@ export async function handleFinalizeEmailChange(
     });
   }
 
-  return reconcileSingleEmailChange(ctx, principal.uid, changeOpId || null, norm.display, norm.canonical, opId, nowMs);
+  if (!/^emc_[\w-]+$/.test(changeOpId)) throw new ApiError(400, OUTCOME_CODES.INVALID_REQUEST, 'Choose a pending email change.');
+  return reconcileSingleEmailChange(ctx, principal.uid, changeOpId, norm.display, norm.canonical, opId, nowMs);
 }
 
 async function reconcileSingleEmailChange(
@@ -436,6 +443,13 @@ async function reconcileSingleEmailChange(
       changeOpId ? tx.get(ctx.db.collection('identityOperations').doc(changeOpId)) : Promise.resolve(null),
     ]);
 
+    const pending = opSnap?.data();
+    if (!pending || pending['uid'] !== uid || pending['action'] !== 'email_change' ||
+        !['provider_pending', 'reconciling'].includes(String(pending['stage'])) ||
+        Number(pending['expiresAtMs']) <= nowMs || pending['pendingClaimDigest'] !== newDigest ||
+        (accSnap.data()?.['emailClaimDigest'] && ![pending['previousClaimDigest'], newDigest].includes(accSnap.data()?.['emailClaimDigest']))) {
+      throw new ApiError(409, OUTCOME_CODES.CONFLICT, 'This change is no longer pending or the new address is still unverified.');
+    }
     if (newClaimSnap.exists) {
       const ownerUid = String(newClaimSnap.data()?.['ownerUid'] ?? '');
       const status = String(newClaimSnap.data()?.['status'] ?? 'active');
@@ -499,7 +513,7 @@ async function reconcileSingleEmailChange(
   await pushNotification(ctx, uid, {
     kind: 'security_alert',
     title: 'Login email updated',
-    body: `Your login email is now ${maskEmailAddress(displayEmail)}. Notice logged for your previous address. Your contact/certificate email and past receipts were not changed.`,
+    body: `Your login email is now ${maskEmailAddress(displayEmail)}. Your contact/certificate email and past receipts were not changed.`,
     targetRoute: '/security',
   });
 
@@ -621,6 +635,7 @@ export async function handleRevokeSessions(
     });
   }
 
+  requireRecentAuth(principal, nowMs);
   // Global revocation ("Sign out everywhere")
   await ctx.auth.revokeRefreshTokens(principal.uid);
   const accRef = ctx.db.collection('accounts').doc(principal.uid);
@@ -684,7 +699,10 @@ export async function handleSubmitAcademicClaim(
 
   const affiliationId = String(payload['affiliationId'] ?? '').trim();
   const institutionKey = String(payload['institutionKey'] ?? 'mgit').trim().toLowerCase();
-  const rollSchemeKey = String(payload['rollSchemeKey'] ?? `${institutionKey}-inst-wide-v1`).trim().toLowerCase();
+  if(!affiliationId || affiliationId.includes('/') || !institutionKey || institutionKey.includes('/') || institutionKey==='visitor')
+    throw new ApiError(400,OUTCOME_CODES.INVALID_REQUEST,'Save a college affiliation before requesting review.');
+  const institution=await ctx.db.collection('institutions').doc(institutionKey).get();
+  const rollSchemeKey=String(institution.get('rollSchemeKey') || institutionKey+'-inst-wide-v1').trim().toLowerCase();
   const rawRoll = String(payload['rollNumber'] ?? '');
   const department = String(payload['department'] ?? '').trim();
   const programme = String(payload['programme'] ?? '').trim();
@@ -726,27 +744,23 @@ export async function handleSubmitAcademicClaim(
     updatedAtMs: nowMs,
   };
 
-  // Store private claim canonical target separately (server-only)
-  await ctx.db.collection('academicClaims').doc(claimId).set({
-    ...claim,
-    rawRollForVerifier: canon.rawText,
-    canonicalRoll: canon.canonical,
-    namespaceKey: canon.namespaceKey,
-  });
-
-  if (affiliationId) {
-    const affRef = ctx.db.collection('profiles').doc(principal.uid).collection('affiliations').doc(affiliationId);
-    const affSnap = await affRef.get();
-    if (affSnap.exists) {
-      await affRef.update({
-        rollNumber: canon.rawText,
-        rollSchemeKey,
-        verificationState: 'pending_review',
-        verified: false,
-        updatedAtMs: nowMs,
-      });
+  const profileRef=ctx.db.collection('profiles').doc(principal.uid);
+  const affiliationRef=profileRef.collection('affiliations').doc(affiliationId);
+  await ctx.db.runTransaction(async tx=>{
+    const [aff,profile]=await Promise.all([tx.get(affiliationRef),tx.get(profileRef)]);
+    if(!profile.exists || !aff.exists || aff.get('institutionKey')!==institutionKey ||
+        aff.get('rollNumber')!==canon.rawText || aff.get('isVisitor'))
+      throw new ApiError(409,OUTCOME_CODES.CONFLICT,'Refresh and check the college and roll number before requesting review.');
+    const previousId=aff.get('pendingClaimId');
+    if(previousId){
+      const previous=await tx.get(ctx.db.collection('academicClaims').doc(previousId));
+      if(previous.get('status')==='pending_review')tx.update(previous.ref,{status:'withdrawn',updatedAtMs:nowMs});
     }
-  }
+    tx.set(ctx.db.collection('academicClaims').doc(claimId),{...claim,rawRollForVerifier:canon.rawText,
+      canonicalRoll:canon.canonical,namespaceKey:canon.namespaceKey});
+    tx.update(affiliationRef,{rollSchemeKey,pendingClaimId:claimId,verificationState:'pending_review',verified:false,updatedAtMs:nowMs});
+    tx.update(profileRef,{profileRevision:Number(profile.get('profileRevision')??0)+1,updatedAtMs:nowMs});
+  });
 
   await writeAuditRecord(ctx, {
     actorUid: principal.uid,
@@ -823,19 +837,14 @@ export async function handleReviewAcademicClaim(
   await requireCampusVerifier(ctx, principal.uid, preData.institutionKey);
 
   if (decision === 'decline') {
-    await claimRef.update({
-      status: 'declined',
-      reviewerUid: principal.uid,
-      reviewReason: reason,
-      updatedAtMs: nowMs,
+    await ctx.db.runTransaction(async tx=>{
+      const affRef=ctx.db.collection('profiles').doc(preData.uid).collection('affiliations').doc(preData.affiliationId);
+      const [current,aff]=await Promise.all([tx.get(claimRef),tx.get(affRef)]);
+      if(current.get('status')!=='pending_review'||aff.get('pendingClaimId')!==claimId)
+        throw new ApiError(409,OUTCOME_CODES.CONFLICT,'This claim is no longer awaiting review.');
+      tx.update(claimRef,{status:'declined',reviewerUid:principal.uid,reviewReason:reason,updatedAtMs:nowMs});
+      tx.update(affRef,{pendingClaimId:null,verificationState:'unverified',verified:false,updatedAtMs:nowMs});
     });
-    if (preData.affiliationId) {
-      const affRef = ctx.db.collection('profiles').doc(preData.uid).collection('affiliations').doc(preData.affiliationId);
-      const affSnap = await affRef.get();
-      if (affSnap.exists) {
-        await affRef.update({ verificationState: 'unverified', verified: false, updatedAtMs: nowMs });
-      }
-    }
     await pushNotification(ctx, preData.uid, {
       kind: 'system',
       title: 'Academic verification needs update',
@@ -872,6 +881,9 @@ export async function handleReviewAcademicClaim(
       return { alreadyApproved: true, conflict: false };
     }
 
+    if (freshClaim.get('status')!=='pending_review' || !affSnap?.exists || affSnap.get('pendingClaimId')!==claimId ||
+        affSnap.get('institutionKey')!==preData.institutionKey || affSnap.get('rollNumber')!==preData.rawRollForVerifier)
+      throw new ApiError(409,OUTCOME_CODES.CONFLICT,'The academic record changed. Request a fresh review.');
     if (rollSnap.exists) {
       const ownerUid = String(rollSnap.data()?.['ownerUid'] ?? '');
       const status = String(rollSnap.data()?.['status'] ?? 'active');
@@ -921,6 +933,7 @@ export async function handleReviewAcademicClaim(
         rollNumber: preData.rawRollForVerifier,
         verified: true,
         verificationState: 'verified',
+        pendingClaimId:null,
         verifiedRollClaimDigest: rollDigest,
         evidenceRef: claimId,
         updatedAtMs: nowMs,
@@ -1185,7 +1198,10 @@ export async function handleAdvanceTerm(
 
   const affRef = ctx.db.collection('profiles').doc(principal.uid).collection('affiliations').doc(affiliationId);
   const updated = await ctx.db.runTransaction(async (tx) => {
-    const snap = await tx.get(affRef);
+    const profileRef=ctx.db.collection('profiles').doc(principal.uid);
+    const [snap,profile] = await Promise.all([tx.get(affRef),tx.get(profileRef)]);
+    if(!profile.exists || (payload['profileRevision']!=null && payload['profileRevision']!==profile.get('profileRevision')))
+      throw new ApiError(409,OUTCOME_CODES.REVISION_CONFLICT,'Reload the latest academic details before changing term.');
     if (!snap.exists) throw new ApiError(404, OUTCOME_CODES.NOT_FOUND, 'Affiliation not found.');
     const cur = snap.data() as AffiliationRecord;
     const history: TermHistoryEntry[] = [...(cur.termHistory ?? [])];
@@ -1224,6 +1240,7 @@ export async function handleAdvanceTerm(
     };
     const { classLabel } = buildAcademicSummary(nextAff);
     nextAff.classLabel = classLabel;
+    tx.update(profileRef,{profileRevision:Number(profile.get('profileRevision')??0)+1,updatedAtMs:nowMs});
     tx.set(affRef, nextAff);
     return nextAff;
   });

@@ -10,16 +10,9 @@ export function KwikMark({ size = 28 }: { size?: number }) {
       aria-hidden="true"
       focusable="false"
     >
-      <path d={KWIK_LOGO_SVG_PATH.stem} stroke="var(--kwik-action)" strokeWidth={3.5} strokeLinecap="round" fill="none" />
-      <path d={KWIK_LOGO_SVG_PATH.upperArm} stroke="var(--kwik-action)" strokeWidth={3.2} strokeLinecap="round" fill="none" />
-      <path d={KWIK_LOGO_SVG_PATH.lowerArmTop} stroke="var(--kwik-action)" strokeWidth={3.2} strokeLinecap="round" fill="none" />
-      <path d={KWIK_LOGO_SVG_PATH.lowerArmBottom} stroke="var(--kwik-action)" strokeWidth={3.2} strokeLinecap="round" fill="none" />
-      <circle
-        cx={KWIK_LOGO_SVG_PATH.notchCircle.cx}
-        cy={KWIK_LOGO_SVG_PATH.notchCircle.cy}
-        r={KWIK_LOGO_SVG_PATH.notchCircle.r}
-        fill="var(--kwik-paper)"
-      />
+      <path d={KWIK_LOGO_SVG_PATH.ticket} fill="#095440" />
+      <path d={KWIK_LOGO_SVG_PATH.letter} fill="#fbfff9" />
+      <path d={KWIK_LOGO_SVG_PATH.fold} fill="#7bf0b3" />
     </svg>
   );
 }

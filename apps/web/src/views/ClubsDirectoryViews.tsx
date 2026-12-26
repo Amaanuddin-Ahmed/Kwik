@@ -38,8 +38,8 @@ export function ClubsDirectoryView({
   const [myData, setMyData] = useState<{
     following: ClubFollowRecord[];
     applications: ClubApplicationRecord[];
-    memberships: MembershipRecord[];
-    roles: MembershipRecord[];
+    memberships: (MembershipRecord & {handoverPending?:boolean})[];
+    roles: (MembershipRecord & {handoverPending?:boolean})[];
   }>({ following: [], applications: [], memberships: [], roles: [] });
   const [selected, setSelected] = useState<ClubResult | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
@@ -57,12 +57,15 @@ export function ClubsDirectoryView({
   const [applyShareEmail, setApplyShareEmail] = useState(false);
   const [applyProjectUrl, setApplyProjectUrl] = useState('');
 
+  const queryVersion=React.useRef(0);
   async function loadDirectory(q = query, cat = category, dept = department) {
+    const version=++queryVersion.current;
     const params = new URLSearchParams();
     if (q.trim()) params.set('q', q.trim());
     if (cat !== 'all') params.set('category', cat);
     if (dept !== 'All') params.set('department', dept);
     const res = await apiGet<{ items: ClubResult[]; totalDirectorySize: number }>(`/v1/directory?${params.toString()}`);
+    if(version!==queryVersion.current)return;
     if (res.ok && res.data) {
       setItems(res.data.items);
       setTotal(res.data.totalDirectorySize);
@@ -193,6 +196,28 @@ export function ClubsDirectoryView({
             )}
           </div>
 
+          {selected.canJoin && <details key={selected.key}>
+            <summary>Request ownership review</summary>
+            <form className="stack-12" onSubmit={async e=>{
+              e.preventDefault();
+              const form=e.currentTarget;
+              const fields=new FormData(form);
+              try{
+                const result=await apiCommand('claimClub',{directoryKey:selected.key,proofMethod:fields.get('method'),proofReference:fields.get('reference')});
+                setMsg(result.message);
+                if(result.ok)form.reset();
+              }catch{setMsg('Reconnect to submit your claim.');}
+            }}>
+              <p>This sends a private request to campus reviewers. Club access stays unchanged until review.</p>
+              <label>Evidence<select className="field-select" name="method">
+                <option value="campus_channel">Official campus channel</option>
+                <option value="faculty_letter">Faculty letter</option>
+                <option value="department_office">Department office</option>
+              </select></label>
+              <label>Public reference or letter number<input className="text-input" name="reference" required maxLength={200}/></label>
+              <button className="btn btn-secondary">Send for review</button>
+            </form>
+          </details>}
           {selected.canJoin && (
             <form onSubmit={(e) => void submitApplication(e, selected)} className="stack-12" style={{ borderTop: '1px solid var(--kwik-border)', paddingTop: 12 }}>
               <h3>Apply to join</h3>
@@ -268,6 +293,14 @@ export function ClubsDirectoryView({
                     <strong>{m.clubName}</strong>
                     <div className="support-text">Role: {m.role} · Status: {m.status}</div>
                   </div>
+                  {m.handoverPending && <button className="btn btn-secondary" onClick={async ()=>{
+                    if(!window.confirm('Accept responsibility for '+m.clubName+'? The previous owner keeps administrator access. Reporting credentials stay separate.'))return;
+                    try{
+                      const r=await apiCommand('transferClubOwnership',{action:'accept',clubId:m.clubId});
+                      setMsg(r.message);
+                      if(r.ok)await loadMyClubs();
+                    }catch{setMsg('Refresh My clubs to check the handover.');}
+                  }}>Accept ownership</button>}
                   <span className="pill pill-green">{m.role}</span>
                 </div>
               ))
@@ -435,11 +468,36 @@ export function DiscoverEventsView({
   const [offers, setOffers] = useState<SeatOfferRecord[]>([]);
   const [msg, setMsg] = useState<string | null>(null);
 
-  useEffect(() => {
-    void apiGet<{ offers: SeatOfferRecord[] }>('/v1/offers').then((r) => {
-      if (r.ok && r.data?.offers) setOffers(r.data.offers);
-    });
-  }, []);
+  const [now,setNow]=useState(Date.now);
+  const [revision,refresh]=useState(0);
+  const [responding,lock]=useState(false);
+  useEffect(()=>{
+    let current=true;
+    let offset=0;
+    async function update(){
+      try {
+        const r=await apiGet<{offers:SeatOfferRecord[]}>('/v1/offers');
+        if(current && r.ok && r.data){
+          offset=r.serverTimeMs-Date.now();
+          setNow(r.serverTimeMs);
+          setOffers(r.data.offers);
+        }
+      }catch{if(current)setMsg('Reconnect to refresh seat offers.');}
+    }
+    void update();
+    const timer=setInterval(()=>setNow(Date.now()+offset),1000);
+    const sync=setInterval(()=>{if(!document.hidden)void update();},30000);
+    return ()=>{current=false;clearInterval(timer);clearInterval(sync);};
+  },[revision]);
+  async function decide(offerId:string,decision:'claim'|'decline'){
+    if(responding)return;
+    lock(true);
+    try{
+      const r=await apiCommand('respondSeatOffer',{offerId,decision});
+      setMsg(r.message);
+    }catch{setMsg('Connection lost. Check your offer before trying again.');}
+    finally{lock(false);refresh(n=>n+1);}
+  }
 
   const filtered = publicEvents.filter((ev) => {
     const q = search.trim().toLowerCase();
@@ -460,29 +518,23 @@ export function DiscoverEventsView({
         <div key={offer.offerId} className="surface-block stack-8">
           <div className="row-between">
             <strong>Seat offer: {offer.eventTitle}</strong>
-            <span className="pill pill-amber">Expires soon</span>
+            <span className="pill pill-amber">{offer.expiresAtMs<=now?'Offer expired':Math.ceil((offer.expiresAtMs-now)/60000)+' min left'}</span>
           </div>
           <div className="support-text">{offer.sessionName}</div>
           <div className="row-wrap">
             <button
               type="button"
               className="btn btn-primary btn-sm"
-              onClick={async () => {
-                const r = await apiCommand('respondSeatOffer', { offerId: offer.offerId, decision: 'claim' });
-                setMsg(r.message);
-              }}
+              disabled={responding || offer.expiresAtMs<=now} onClick={()=>void decide(offer.offerId,'claim')}
             >
               Claim seat
             </button>
             <button
               type="button"
               className="btn btn-quiet btn-sm"
-              onClick={async () => {
-                const r = await apiCommand('respondSeatOffer', { offerId: offer.offerId, decision: 'decline' });
-                setMsg(r.message);
-              }}
+              disabled={responding || offer.expiresAtMs<=now} onClick={()=>void decide(offer.offerId,'decline')}
             >
-              Pass to next person
+              Decline seat
             </button>
           </div>
         </div>

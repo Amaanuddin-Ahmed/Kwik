@@ -213,10 +213,10 @@ export async function processExportJob(params: {
       return { ok: false, code: OUTCOME_CODES.RECONNECT_NEEDED, status: 'paused', message: 'Connected account does not match authorised club account.' };
     }
 
-    if (meta.sharingStatus === 'public_warning') {
+    if (meta.sharingStatus !== 'restricted') {
       await store.updateIntegration(job.destinationKey, {
         status: 'paused',
-        sharingStatus: 'public_warning',
+        sharingStatus: meta.sharingStatus,
         lastErrorCode: OUTCOME_CODES.PUBLIC_SHARING_BLOCKED,
       });
       await store.markJob(job.jobId, {
@@ -230,7 +230,7 @@ export async function processExportJob(params: {
         ok: false,
         code: OUTCOME_CODES.PUBLIC_SHARING_BLOCKED,
         status: 'paused',
-        message: 'Spreadsheet is publicly accessible. Private exports are paused until sharing is restricted.',
+        message: 'Private exports paused. Confirm that the sheet has restricted sharing.',
       };
     }
 
@@ -589,11 +589,11 @@ export async function reconcileDestination(params: {
     matchedCount += 1;
   }
 
-  const publicRisk = meta.sharingStatus === 'public_warning';
+  const publicRisk = meta.sharingStatus !== 'restricted';
   if (publicRisk) {
     await store.updateIntegration(destinationKey, {
       status: 'paused',
-      sharingStatus: 'public_warning',
+      sharingStatus: meta.sharingStatus,
       lastErrorCode: OUTCOME_CODES.PUBLIC_SHARING_BLOCKED,
       lastVerifiedAtMs: nowMs,
     });

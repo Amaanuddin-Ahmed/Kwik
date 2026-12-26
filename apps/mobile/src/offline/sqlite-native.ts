@@ -1,3 +1,4 @@
+import { getRandomBytesAsync } from 'expo-crypto';
 import { Platform } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
 import * as SQLite from 'expo-sqlite';
@@ -22,8 +23,7 @@ export async function openProtectedNativeDatabase(): Promise<SqlDatabase> {
     keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
   });
   if (!key) {
-    const bytes = new Uint8Array(32);
-    globalThis.crypto.getRandomValues(bytes);
+    const bytes = await getRandomBytesAsync(32);
     key = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
     await SecureStore.setItemAsync(DB_KEY_STORAGE, key, {
       keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
@@ -35,6 +35,7 @@ export async function openProtectedNativeDatabase(): Promise<SqlDatabase> {
   const cipherRow = await rawDb.getFirstAsync<{ cipher_version?: string }>('PRAGMA cipher_version;');
   const encrypted = Boolean(cipherRow?.cipher_version);
 
+  if (!encrypted) {await rawDb.closeAsync(); throw new Error('SQLCipher is unavailable.');}
   const wrapper: SqlDatabase = {
     async exec(sql) {
       await rawDb.execAsync(sql);

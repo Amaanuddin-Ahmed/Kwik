@@ -38,10 +38,9 @@ export function buildGoogleOAuthAuthorizeUrl(params: {
   url.searchParams.set('client_id', params.clientId);
   url.searchParams.set('redirect_uri', params.redirectUri);
   url.searchParams.set('response_type', 'code');
-  url.searchParams.set('scope', 'openid email https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/spreadsheets');
+  url.searchParams.set('scope', 'openid email https://www.googleapis.com/auth/drive.file');
   url.searchParams.set('access_type', 'offline');
   url.searchParams.set('prompt', 'consent select_account');
-  url.searchParams.set('include_granted_scopes', 'true');
   url.searchParams.set('state', params.state);
   url.searchParams.set('code_challenge', params.codeChallenge);
   url.searchParams.set('code_challenge_method', 'S256');
@@ -174,12 +173,13 @@ export class GoogleSheetsAdapter implements SheetAdapter {
 
   private async checkSharingStatus(spreadsheetId: string, accessToken: string): Promise<SheetSharingStatus> {
     try {
-      const perms = await this.requestJson<{ permissions?: { type?: string; role?: string }[] }>(
-        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(spreadsheetId)}/permissions?fields=permissions(type,role)`,
+      const perms = await this.requestJson<{ nextPageToken?: string; permissions?: { type?: string; role?: string }[] }>(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(spreadsheetId)}/permissions?fields=nextPageToken,permissions(type,role)`,
         accessToken
       );
       const list = perms.permissions ?? [];
-      if (list.some((p) => p.type === 'anyone')) {
+      if (!list.length || perms.nextPageToken || list.some(p=>!p.type)) return 'unknown';
+      if (list.some((p) => p.type !== 'user')) {
         return 'public_warning';
       }
       return 'restricted';
@@ -205,9 +205,9 @@ export class GoogleSheetsAdapter implements SheetAdapter {
     );
     const sheets = meta.sheets ?? [];
     const match =
-      (params.sheetTabId != null
+      params.sheetTabId != null
         ? sheets.find((s) => s.properties?.sheetId === params.sheetTabId)
-        : undefined) ?? sheets.find((s) => s.properties?.title === params.sheetTabTitle);
+        : sheets.find((s) => s.properties?.title === params.sheetTabTitle);
     if (!match?.properties || match.properties.sheetId == null || !match.properties.title) {
       throw new SheetAdapterError('TAB_MISSING', `Tab "${params.sheetTabTitle}" not found in spreadsheet.`, false);
     }

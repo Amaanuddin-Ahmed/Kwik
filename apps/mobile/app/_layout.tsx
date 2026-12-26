@@ -1,3 +1,4 @@
+import { AccountGate } from '../src/components/AccountGate';
 import React from 'react';
 import { Stack } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
@@ -8,7 +9,7 @@ export default function RootLayout() {
   return (
     <SafeAreaProvider>
       <StatusBar style="dark" />
-      <Stack
+      <AccountGate><Stack
         screenOptions={{
           headerStyle: { backgroundColor: LIGHT_THEME.paper },
           headerTintColor: LIGHT_THEME.ink,
@@ -21,7 +22,7 @@ export default function RootLayout() {
         <Stack.Screen name="scanner" options={{ title: 'Gate scanner', headerStyle: { backgroundColor: LIGHT_THEME.scannerBg }, headerTintColor: LIGHT_THEME.scannerInk }} />
         <Stack.Screen name="organise" options={{ title: 'Organise' }} />
         <Stack.Screen name="settings" options={{ title: 'Settings' }} />
-      </Stack>
+      </Stack></AccountGate>
     </SafeAreaProvider>
   );
 }

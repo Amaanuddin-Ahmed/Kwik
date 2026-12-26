@@ -6,16 +6,9 @@ import { KWIK_LOGO_SVG_PATH, LIGHT_THEME, RADII, SPACING, TOUCH_TARGET_MIN, TYPE
 export function KwikLogoMark({ size = 28, color = LIGHT_THEME.action, bg = LIGHT_THEME.paper }: { size?: number; color?: string; bg?: string }) {
   return (
     <Svg width={size} height={size} viewBox={KWIK_LOGO_SVG_PATH.viewBox} accessibilityLabel="kwik" role="img">
-      <Path d={KWIK_LOGO_SVG_PATH.stem} stroke={color} strokeWidth={3.4} strokeLinecap="round" fill="none" />
-      <Path d={KWIK_LOGO_SVG_PATH.upperArm} stroke={color} strokeWidth={3.2} strokeLinecap="round" fill="none" />
-      <Path d={KWIK_LOGO_SVG_PATH.lowerArmTop} stroke={color} strokeWidth={3.2} strokeLinecap="round" fill="none" />
-      <Path d={KWIK_LOGO_SVG_PATH.lowerArmBottom} stroke={color} strokeWidth={3.2} strokeLinecap="round" fill="none" />
-      <Circle
-        cx={KWIK_LOGO_SVG_PATH.notchCircle.cx}
-        cy={KWIK_LOGO_SVG_PATH.notchCircle.cy}
-        r={KWIK_LOGO_SVG_PATH.notchCircle.r}
-        fill={bg}
-      />
+      <Path d={KWIK_LOGO_SVG_PATH.ticket} fill="#095440" />
+      <Path d={KWIK_LOGO_SVG_PATH.letter} fill="#fbfff9" />
+      <Path d={KWIK_LOGO_SVG_PATH.fold} fill="#7bf0b3" />
     </Svg>
   );
 }
@@ -98,7 +91,7 @@ export function StatusIcon({ kind, color }: { kind: 'tick' | 'clock' | 'stop' | 
 export function NonProdBanner() {
   return (
     <View style={styles.banner} accessibilityRole="text">
-      <Text style={styles.bannerText}>Development build · isolated emulator · local test sink</Text>
+      <Text style={styles.bannerText}>Test build · check your environment before scanning</Text>
     </View>
   );
 }

@@ -270,7 +270,7 @@ export function ProfileEditorView({
   profile: ProfileRecord | null;
   onSaved: (next: ProfileRecord) => void;
 }) {
-  const [displayName, setDisplayName] = useState(profile?.displayName ?? '');
+  const [displayName, setDisplayName] = useState(profile?.displayName ?? auth.currentUser?.displayName ?? '');
   const [contactEmail, setContactEmail] = useState(profile?.contactEmail ?? '');
   const [phone, setPhone] = useState(profile?.phone ?? '');
   const [phoneCountry, setPhoneCountry] = useState(profile?.phoneCountry ?? '+91');
@@ -317,6 +317,7 @@ export function ProfileEditorView({
     setStatus(null);
     const res = await apiCommand<{ profile: ProfileRecord }>('saveProfile', {
       displayName,
+      profileRevision: profile?.profileRevision ?? 0,
       contactEmail,
       phone,
       phoneCountry,
@@ -557,6 +558,7 @@ export function ProfileEditorView({
 }
 
 export function PassView({
+  invitation,
   profile,
   publicEvents,
   grants,
@@ -566,6 +568,7 @@ export function PassView({
   profile: ProfileRecord | null;
   publicEvents: PublicEventPreview[];
   grants: GrantRecord[];
+  invitation?: PublicEventPreview | null;
   onProfileUpdated: (next: ProfileRecord) => void;
   onRefreshData: () => Promise<void>;
 }) {
@@ -578,6 +581,20 @@ export function PassView({
   const [offlineLocalCancelled, setOfflineLocalCancelled] = useState<Record<string, boolean>>({});
   const [activeGrantId, setActiveGrantId] = useState<string | null>(null);
   const [selectedEvent, setSelectedEvent] = useState<PublicEventPreview | null>(null);
+  const [chosenSession, setChosenSession] = useState('');
+  const issuing = React.useRef(false);
+  const preparation = React.useRef<HTMLDivElement>(null);
+  function selectEvent(ev: PublicEventPreview) {
+    setSelectedEvent(ev);
+    setChosenSession(ev.sessionsPreview.find(x => x.status !== 'cancelled')?.sessionId ?? '');
+    setPrepFields([...ev.requiredFields,...ev.optionalFields.filter(f=>selectedDefaults.includes(f))]);
+    setPrepOffline(false);
+    setPrepMsg(null);
+    requestAnimationFrame(()=>preparation.current?.scrollIntoView({block:'start'}));
+  }
+  useEffect(()=>{
+    if (invitation && invitation.lifecycle !== 'cancelled') selectEvent(invitation);
+  }, [invitation?.eventId]);
   const [prepFields, setPrepFields] = useState<DisclosableFieldId[]>(['name', 'email']);
   const [prepDecisionMode, setPrepDecisionMode] = useState<'advance' | 'manual'>('advance');
   const [prepOffline, setPrepOffline] = useState(false);
@@ -607,6 +624,13 @@ export function PassView({
   }, [expiresAtMs]);
 
   async function issueGeneral() {
+    if (issuing.current) return;
+    issuing.current = true;
+    try { await issueGeneralRequest(); }
+    catch { setStatusMsg('Reconnect to refresh your pass.'); }
+    finally { issuing.current = false; }
+  }
+  async function issueGeneralRequest() {
     const res = await apiCommand<{ qrPayload: string; expiresAtMs: number }>('issuePresentation', { mode: 'general' });
     if (res.ok && res.data) {
       setQrPayload(res.data.qrPayload);
@@ -638,6 +662,19 @@ export function PassView({
     }
   }, [profile]);
 
+  useEffect(() => {
+    if (!qrPayload || !expiresAtMs || mode === 'offline') return;
+    const rotate = () => {
+      if (document.hidden) return;
+      if (Date.now() < expiresAtMs - 15000) return;
+      if (mode === 'prepared' && activeGrantId) void issuePrepared(activeGrantId).catch(()=>setStatusMsg('Reconnect to refresh this pass.'));
+      else void issueGeneral();
+    };
+    const timer = window.setTimeout(rotate, Math.max(1000, expiresAtMs - Date.now() - 15000));
+    document.addEventListener('visibilitychange',rotate);
+    return () => { window.clearTimeout(timer); document.removeEventListener('visibilitychange', rotate); };
+  }, [expiresAtMs,mode,qrPayload,activeGrantId]);
+
   async function applyPreset(nextPreset: SharingPreset) {
     setPreset(nextPreset);
     const fields = nextPreset === 'custom' ? selectedDefaults : [...SHARING_PRESET_FIELDS[nextPreset]];
@@ -645,6 +682,7 @@ export function PassView({
     if (!profile) return;
     const res = await apiCommand<{ profile: ProfileRecord }>('saveProfile', {
       displayName: profile.displayName,
+      profileRevision: profile.profileRevision,
       contactEmail: profile.contactEmail,
       phone: profile.phone,
       phoneCountry: profile.phoneCountry,
@@ -660,10 +698,10 @@ export function PassView({
 
   async function submitPrepare() {
     if (!selectedEvent) return;
-    const ses = selectedEvent.sessionsPreview[0];
-    if (!ses) return;
+    const ses = selectedEvent.sessionsPreview.find(s=>s.sessionId===chosenSession && s.status !== 'cancelled');
+    if (!ses) { setPrepMsg({tone:'blocked',text:'Choose an available session.'}); return; }
     setPrepMsg(null);
-    const res = await apiCommand<{ grantId: string; offlineQrPayload?: string | null }>('prepareSession', {
+    const res = await apiCommand<{ grantId: string; offlineQrPayload?: string | null; offlineDisplayCloseAtMs?:number|null }>('prepareSession', {
       eventId: selectedEvent.eventId,
       sessionId: ses.sessionId,
       decisionMode: prepDecisionMode,
@@ -677,7 +715,7 @@ export function PassView({
         setQrPayload(res.data.offlineQrPayload);
         setMode('offline');
         setActiveGrantId(res.data.grantId);
-        setExpiresAtMs(ses.endAtMs);
+        setExpiresAtMs(res.data.offlineDisplayCloseAtMs ?? ses.endAtMs);
         setStatusMsg('Prepared for offline capture · verify after reconnection');
       } else {
         await issuePrepared(res.data.grantId);
@@ -688,6 +726,11 @@ export function PassView({
     }
   }
 
+  useEffect(()=>{
+    const showPending=()=>setOfflineLocalCancelled({});
+    window.addEventListener('online',showPending);
+    return ()=>window.removeEventListener('online',showPending);
+  },[]);
   const activeGrants = grants.filter((g) => g.status === 'active' && !offlineLocalCancelled[g.grantId]);
   const isExpired = expiresAtMs != null && secondsLeft === 0;
 
@@ -731,7 +774,7 @@ export function PassView({
         <div className="pass-footer">
           <div className="row-between">
             <span className="muted-text tabular">
-              {secondsLeft != null && !isExpired ? `Rotates in ${secondsLeft}s` : 'Not currently rotating'}
+              {secondsLeft != null && !isExpired ? `Expires in ${secondsLeft}s` : 'No active pass'}
             </span>
             <span className="muted-text">Contains random token only</span>
           </div>
@@ -739,7 +782,7 @@ export function PassView({
             <button type="button" className="btn btn-primary btn-sm" onClick={() => void issueGeneral()}>
               <Icon name="refresh" size={16} /> Refresh pass
             </button>
-            {qrPayload && !isExpired && (
+            {CLIENT_ENV.projectId?.startsWith('demo-') && qrPayload && !isExpired && (
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
@@ -772,7 +815,7 @@ export function PassView({
       <div className="surface-block stack-12">
         <h2>Suggested sharing defaults</h2>
         <p className="support-text" style={{ marginBottom: 0 }}>
-          A field a club never asks for can never be sent. Narrowing defaults cancels affected advance approvals.
+          Review every request. Reducing what you share cancels affected advance approvals.
         </p>
         <div className="row-wrap">
           {SHARING_PRESETS.filter((p) => p !== 'custom').map((p) => (
@@ -813,10 +856,10 @@ export function PassView({
                     className="btn btn-danger btn-sm"
                     onClick={async () => {
                       if (!navigator.onLine) {
-                        // A10: Hide pass locally and mark pending remote withdrawal
+                        // Hiding a code does not withdraw a grant on the server.
                         setOfflineLocalCancelled((m) => ({ ...m, [g.grantId]: true }));
                         setQrPayload(null);
-                        setStatusMsg('Remote withdrawal pending — reconnect to confirm server state.');
+                        setStatusMsg('Hidden on this device only. Reconnect to cancel approval on the server.');
                         return;
                       }
                       const res = await apiCommand('revokePreparation', { grantId: g.grantId });
@@ -853,12 +896,7 @@ export function PassView({
                 type="button"
                 className="btn btn-secondary btn-sm"
                 disabled={ev.lifecycle === 'cancelled'}
-                onClick={() => {
-                  setSelectedEvent(ev);
-                  setPrepFields([...ev.requiredFields, ...ev.optionalFields.filter((f) => selectedDefaults.includes(f))]);
-                  setPrepOffline(false);
-                  setPrepMsg(null);
-                }}
+                onClick={() => selectEvent(ev)}
               >
                 Prepare
               </button>
@@ -868,7 +906,14 @@ export function PassView({
 
         {selectedEvent && (
           <div style={{ borderTop: '1px solid var(--kwik-border)', paddingTop: 16 }} className="stack-12">
-            <h3>{selectedEvent.title}</h3>
+            <div ref={preparation} style={{scrollMarginTop:100}}>
+              <h3>{selectedEvent.title}</h3>
+              <label className="field-label" htmlFor="pass-session">Session</label>
+              <select id="pass-session" className="field-select" value={chosenSession} onChange={e=>{setChosenSession(e.target.value);setPrepOffline(false);}}>
+                {selectedEvent.sessionsPreview.map(s=><option key={s.sessionId} value={s.sessionId} disabled={s.status==='cancelled'}>{s.name} · {s.status}</option>)}
+              </select>
+              <p className="support-text">{selectedEvent.recipientClubName} · retained for {selectedEvent.retentionDays} days. Cancel unused approvals from this pass.</p>
+            </div>
             <p className="support-text" style={{ marginBottom: 0 }}>
               {buildPlainDisclosureNotice({
                 clubName: selectedEvent.clubName,
@@ -923,7 +968,7 @@ export function PassView({
                 <input type="checkbox" checked={prepOffline} onChange={(e) => setPrepOffline(e.target.checked)} />
                 <span>
                   <strong>Prepare offline pass</strong>
-                  <div className="support-text">Saves a single-use permit for low-risk capture if gate signal drops.</div>
+                  <div className="support-text">Keep this page open. Closing or reloading clears the single-use code.</div>
                 </span>
               </label>
             )}

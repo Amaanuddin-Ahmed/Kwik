@@ -1,10 +1,16 @@
+import { useFocusEffect } from 'expo-router';
+import { useWindowDimensions } from 'react-native';
+import QRCode from 'react-native-qrcode-svg';
+import { request } from '../src/lib/api';
+import type { ProfileRecord, InboxItemProjection } from '@kwik/contracts';
+import { Approval } from '../src/components/Approval';
 import React, { useEffect, useRef, useState } from 'react';
 import { AppState, SafeAreaView, ScrollView, StyleSheet, Text, View } from 'react-native';
 import * as Brightness from 'expo-brightness';
 import { LIGHT_THEME, RADII, SPACING, TYPE_SCALE } from '@kwik/design';
 import { KwikButton } from '../src/components/KwikPrimitives.js';
 import { PassBrightnessController } from '../src/lib/brightness.js';
-import { auth, KWIK_API_BASE } from '../src/lib/firebase.js';
+
 
 export default function PassScreen() {
   const [qrPayload, setQrPayload] = useState<string | null>(null);
@@ -21,46 +27,61 @@ export default function PassScreen() {
     })
   );
 
-  // E03: Always restore brightness on background, lock, blur, and unmount!
-  useEffect(() => {
-    const sub = AppState.addEventListener('change', (nextState) => {
-      if (nextState !== 'active') {
-        void brightnessRef.current.restore();
-        setBoosted(false);
-      }
-    });
-    return () => {
-      sub.remove();
-      void brightnessRef.current.restore();
-    };
-  }, []);
+  const [now,setNow]=useState(Date.now());
+  const [details,setDetails]=useState<{profile:ProfileRecord;item:InboxItemProjection}|null>(null);
+  const [feedback,setFeedback]=useState('');
+  const width=useWindowDimensions().width;
+  const generation=useRef(0);
+  const issuing=useRef(false);
+  const active=useRef(false);
+  const next=useRef(0);
 
   async function refreshPass() {
+    if(!active.current || issuing.current) return;
+    issuing.current=true;
+    const v=generation.current;
+    next.current=Date.now()+15000;
     try {
-      const user = auth.currentUser;
-      if (!user) {
-        setStatus('Sign in first to issue a server-backed pass.');
-        return;
-      }
-      const token = await user.getIdToken();
-      const res = await fetch(`${KWIK_API_BASE}/v1/commands/issuePresentation`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ operationId: `mob_${Date.now()}`, schemaVersion: 1, deviceId: 'mobile-expo', payload: { mode: 'general' } }),
-      });
-      const json = (await res.json()) as { ok: boolean; message: string; data?: { qrPayload: string; expiresAtMs: number } };
-      if (json.ok && json.data) {
-        setQrPayload(json.data.qrPayload);
-        setExpiresAtMs(json.data.expiresAtMs);
-        setStatus('Review each request · expires automatically');
-      } else {
-        setStatus(json.message);
-      }
-    } catch {
-      setQrPayload(null);
-      setStatus('Offline — use a prepared offline pass or visit the help desk.');
-    }
+      const result=await request<{qrPayload:string;expiresAtMs:number;refreshAfterMs:number}>('issuePresentation',{mode:'general'});
+      if(v!==generation.current) return;
+      if (!result.ok || !result.data) {setStatus(result.message);setQrPayload(null);return;}
+      setQrPayload(result.data.qrPayload);
+      const ttl=result.data.expiresAtMs-result.serverTimeMs;
+      setExpiresAtMs(Date.now()+ttl);
+      next.current=Date.now()+Math.max(5000,ttl-15000);
+      setStatus('Ask the volunteer to scan once. Review any request here.');
+    } catch {if(v===generation.current)setStatus('Connection lost. Reconnect or ask the help desk.');}
+    finally {if(v===generation.current)issuing.current=false;}
   }
+
+  useFocusEffect(React.useCallback(()=>{
+    let checking=false;
+    async function review() {
+      if(checking || !active.current) return;
+      const v=generation.current;
+      checking=true;
+      try {
+        const inbox=await request<{items:InboxItemProjection[]}>('/v1/inbox');
+        const item=inbox.data?.items.find(r=>r.status==='pending' && r.deadlineAtMs>inbox.serverTimeMs);
+        const profile=item ? (await request<{profile:ProfileRecord}>('/v1/profile')).data?.profile : null;
+        if(v===generation.current) setDetails(item&&profile ? {item,profile} : null);
+      } catch {if(v===generation.current)setDetails(null);}
+      finally {checking=false;}
+    }
+    function visibility(visible:boolean) {
+      generation.current++;
+      active.current=visible;
+      issuing.current=false;
+      setDetails(null);setQrPayload(null);setNow(Date.now());
+      if (visible) {void refreshPass();void review();}
+      else {void brightnessRef.current.restore();setBoosted(false);}
+    }
+    visibility(AppState.currentState==='active');
+    const sub=AppState.addEventListener('change',s=>visibility(s==='active'));
+    const tick=setInterval(()=>{if(active.current){setNow(Date.now());if(Date.now()>=next.current)void refreshPass();}},1000);
+    const check=setInterval(()=>void review(),3000);
+    return ()=>{clearInterval(tick);clearInterval(check);sub.remove();visibility(false);};
+  },[]));
 
   async function toggleBrightness() {
     if (boosted) {
@@ -73,11 +94,13 @@ export default function PassScreen() {
     setManualBrightnessTip(res.manualGuidance);
   }
 
-  const expired = expiresAtMs != null && Date.now() >= expiresAtMs;
+  const expired = expiresAtMs != null && now >= expiresAtMs;
 
   return (
     <SafeAreaView style={styles.root}>
       <ScrollView contentContainerStyle={styles.container}>
+        {!!feedback && <Text accessibilityLiveRegion="polite">{feedback}</Text>}
+        {details && <Approval key={details.item.requestId} {...details} onResult={message=>{setDetails(null);setFeedback(message);}}/>}
         <View style={styles.passCard}>
           <View style={styles.passHeader}>
             <Text style={styles.passTitle}>General pass</Text>
@@ -85,15 +108,12 @@ export default function PassScreen() {
           </View>
           <View style={styles.qrWell}>
             {qrPayload && !expired ? (
-              <Text style={styles.opaqueNote} selectable={false}>
-                Opaque token ready (render with vector QR module in dev build):{'\n'}
-                {qrPayload.slice(0, 14)}…
-              </Text>
+              <QRCode value={qrPayload} size={Math.min(300,width-104)} quietZone={16} ecl="M" />
             ) : (
               <Text style={styles.emptyQr}>{expired ? 'Pass expired — refresh to continue' : 'No active code'}</Text>
             )}
           </View>
-          <Text style={styles.statusText}>{status}</Text>
+          <Text style={styles.statusText}>{qrPayload && expiresAtMs && !expired ? Math.ceil((expiresAtMs-now)/1000)+'s · ' : ''}{status}</Text>
         </View>
 
         <KwikButton label={expired || !qrPayload ? 'Refresh pass' : 'Rotate pass now'} onPress={() => void refreshPass()} />
@@ -125,7 +145,7 @@ const styles = StyleSheet.create({
   passMeta: { fontSize: TYPE_SCALE.support, color: LIGHT_THEME.inkSecondary, marginTop: 2 },
   qrWell: {
     backgroundColor: LIGHT_THEME.qrSurface,
-    padding: SPACING.s32,
+    padding: SPACING.s12,
     minHeight: 240,
     alignItems: 'center',
     justifyContent: 'center',

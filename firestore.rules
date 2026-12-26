@@ -496,7 +496,11 @@ service cloud.firestore {
 
     // Check if the caller holds a valid Firebase Auth token
     function isAuthenticated() {
-      return request.auth != null;
+      return request.auth != null && request.auth.token.email_verified == true
+        && !exists(/databases/$(database)/documents/deletionSuppressions/$(request.auth.uid))
+        && (!exists(/databases/$(database)/documents/accounts/$(request.auth.uid)) ||
+          (get(/databases/$(database)/documents/accounts/$(request.auth.uid)).data.get('revokedAfterMs', 0) <= request.auth.token.get('auth_time', 0) * 1000 &&
+           !(get(/databases/$(database)/documents/accounts/$(request.auth.uid)).data.get('lifecycle', 'active') in ['locked','limited_pending_review','closed','deletion_pending'])));
     }
 
     // Check if the authenticated caller owns the path-scoped resource

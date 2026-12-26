@@ -33,6 +33,10 @@ export const CLIENT_ENV = validatePublicClientEnv({
 
 export const API_BASE = (metaEnv['VITE_KWIK_API_BASE_URL'] ?? 'http://127.0.0.1:5005').replace(/\/$/, '');
 
+if (!CLIENT_ENV.valid) throw new Error(CLIENT_ENV.errors.join(' '));
+if (!CLIENT_ENV.projectId?.startsWith('demo-') && (!metaEnv['VITE_FIREBASE_API_KEY'] || !metaEnv['VITE_FIREBASE_AUTH_DOMAIN'])) {
+  throw new Error('Configure the Firebase client for this environment.');
+}
 const firebaseConfig = {
   apiKey: metaEnv['VITE_FIREBASE_API_KEY'] ?? 'demo-api-key-local-only',
   authDomain: metaEnv['VITE_FIREBASE_AUTH_DOMAIN'] ?? 'demo-kwik-local.firebaseapp.com',
@@ -118,7 +122,7 @@ export async function apiDownloadCsv(eventId: string): Promise<{ ok: boolean; st
   const token = await getIdTokenOrThrow();
   const res = await fetch(`${API_BASE}/v1/events/${encodeURIComponent(eventId)}/export.csv`, {
     method: 'GET',
-    headers: { Authorization: `Bearer ${token}` },
+    headers: { Authorization: `Bearer ${token}`, ...(activeSessionId ? {'X-Kwik-Session-Id': activeSessionId} : {}) },
   });
   const text = await res.text();
   return {

@@ -10,7 +10,7 @@ Prerequisites verified on this machine:
 - Windows PowerShell 5.1 (use `npm.cmd` and `npx.cmd` if `.ps1` execution is disabled)
 
 Steps:
-1. Copy `.env.example` to `.env` if customizing ports or origins. Never commit `.env`.
+1. Follow the [local commands](README.md). For custom configuration set server process variables in the shell or a secret manager. Vite reads client variables under apps/web and Expo reads public variables under apps/mobile. Never copy server secrets to a client.
 2. Emulator ports configured in `firebase.json`:
    - Auth Emulator: `127.0.0.1:9099`
    - Firestore Emulator: `127.0.0.1:8080`
@@ -34,20 +34,21 @@ Keep **development**, **staging**, and **production** in completely separate Fir
 3. Configure authorized domains (bare hostname only, e.g. `app.yourdomain.tld` — no `https://` or port).
 4. Deploy Firestore rules & composite indexes:
    ```powershell
-   npx.cmd -y firebase-tools@latest deploy --only firestore:rules,firestore:indexes --project <PROJECT_ID>
+   npx.cmd -y firebase-tools@14.27.0 deploy --only firestore:rules,firestore:indexes --project <PROJECT_ID>
    ```
-5. Select your region after reviewing campus latency, data residency, and cost (e.g. `asia-south1` for India-first pilots).
+5. Configure the Firebase email template handler to use your trusted HTTPS web origin at `/auth/action`. Serve deep links via the app shell. Keep action codes and query strings out of logs. Configure staging `KWIK_ENV`, `FIREBASE_PROJECT_ID`, `KWIK_ALLOWED_ORIGINS`, application default credentials and the protected 32-byte credential key. Unset emulator host variables. Set client variables with prefixes `VITE_` and `EXPO_PUBLIC_` for `KWIK_ENV`, `KWIK_API_BASE_URL`, `KWIK_SHEET_ADAPTER`, `FIREBASE_PROJECT_ID`, `FIREBASE_AUTH_DOMAIN`, `FIREBASE_API_KEY` and `FIREBASE_USE_EMULATORS=false`. Rebuild before testing. Verify the project ID and template for every action separately.
+6. Select your region after reviewing campus latency, data residency, and cost (e.g. `asia-south1` for India-first pilots).
 
 ## 3. Google Sheets OAuth integration *(EXTERNAL APPROVAL REQUIRED)*
 
-The real `GoogleSheetsAdapter` is implemented in `services/worker/src/google-sheets-adapter.ts` behind the same `SheetAdapter` interface as `LocalTestSinkAdapter`, and verified by contract tests (`tests/worker/sheets-worker.test.ts`).
+The real `GoogleSheetsAdapter` is implemented in `services/worker/src/google-sheets-adapter.ts` behind the same `SheetAdapter` interface as `LocalTestSinkAdapter`, with mocked HTTP contract checks in `tests/worker/sheets-worker.test.ts`. Live delivery remains unverified.
 
 To perform the real Google smoke test with a **disposable club test account**:
 1. In Google Cloud Console (for your staging project), enable:
    - **Google Sheets API**
    - **Google Drive API**
 2. Configure the OAuth Consent Screen:
-   - Add least-privilege scopes: `openid`, `email`, `https://www.googleapis.com/auth/drive.file`, `https://www.googleapis.com/auth/spreadsheets` (avoid broad Drive scopes!).
+   - Add least-privilege scopes: `openid`, `email`, `https://www.googleapis.com/auth/drive.file`. The app creates an event register with file-specific access. No full spreadsheet scope is requested.
    - Add your test Google account under **Test users** while in Testing mode.
 3. Create a **Web application** OAuth 2.0 Client ID with authorized redirect URI:
    - Local: `http://127.0.0.1:5005/v1/oauth/google/callback`

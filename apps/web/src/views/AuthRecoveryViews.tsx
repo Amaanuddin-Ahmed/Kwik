@@ -4,7 +4,7 @@ import { maskEmailAddress } from '@kwik/domain';
 import {
   apiCommand,
   apiGet,
-  applyActionCode,
+  signOut,
   auth,
   browserLocalPersistence,
   browserSessionPersistence,
@@ -12,7 +12,7 @@ import {
   createUserWithEmailAndPassword,
   EmailAuthProvider,
   reauthenticateWithCredential,
-  sendEmailVerification,
+  getActiveSessionId,
   sendPasswordResetEmail,
   setPersistence,
   signInWithEmailAndPassword,
@@ -20,13 +20,15 @@ import {
   verifyPasswordResetCode,
   type User,
 } from '../lib/client.js';
+import { checkActionCode, updateProfile } from 'firebase/auth';
+import { emailAction, sendVerification, isDemo, settings } from './EmailAction.js';
 import { Icon, KwikMark } from '../components/Icons.js';
 import { AccessibleSheet, StatusBanner } from '../components/UiPrimitives.js';
 
 export interface RememberedAccount {
   maskedEmail: string;
   initials: string;
-  emailHint: string;
+
 }
 
 const REMEMBERED_KEY = 'kwik_remembered_accounts_v1';
@@ -34,6 +36,7 @@ const REMEMBERED_KEY = 'kwik_remembered_accounts_v1';
 export function loadRememberedAccounts(): RememberedAccount[] {
   try {
     const raw = localStorage.getItem(REMEMBERED_KEY);
+    if (raw?.includes('"emailHint"')) { clearRememberedAccounts(); return []; }
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed.slice(0, 4) : [];
@@ -47,7 +50,7 @@ export function saveRememberedAccount(email: string, name: string): void {
     const masked = maskEmailAddress(email);
     const initials = (name || email).trim().slice(0, 2).toUpperCase();
     const list = loadRememberedAccounts().filter((a) => a.maskedEmail !== masked);
-    list.unshift({ maskedEmail: masked, initials, emailHint: email });
+    list.unshift({ maskedEmail: masked, initials,  });
     localStorage.setItem(REMEMBERED_KEY, JSON.stringify(list.slice(0, 4)));
   } catch {
     // private browsing may block localStorage
@@ -85,6 +88,9 @@ export function EnhancedAuthView({
   const [password, setPassword] = useState('');
   const [confirmPw, setConfirmPw] = useState('');
   const [showPw, setShowPw] = useState(false);
+  const [name, setName] = useState('');
+  const [remember, setRemember] = useState(false);
+  const [resetSent, setResetSent] = useState(false);
   const [useOnce, setUseOnce] = useState(false);
   const [eventCodeInput, setEventCodeInput] = useState('');
   const [remembered, setRemembered] = useState<RememberedAccount[]>(() => loadRememberedAccounts());
@@ -92,9 +98,8 @@ export function EnhancedAuthView({
   const [notice, setNotice] = useState<{ tone: 'success' | 'waiting' | 'blocked' | 'neutral'; heading: string; body?: string } | null>(null);
 
   // One-time Firebase email action validation (06.6, 10.8, K07)
-  const search = new URLSearchParams(window.location.search);
-  const actionMode = search.get('mode');
-  const oobCode = search.get('oobCode');
+  const actionMode = emailAction?.action;
+  const oobCode = emailAction?.code;
   const [resetTargetMasked, setResetTargetMasked] = useState<string | null>(null);
   const [resetCodeStatus, setResetCodeStatus] = useState<'checking' | 'valid' | 'invalid'>('checking');
 
@@ -106,9 +111,16 @@ export function EnhancedAuthView({
     }
     let cancelled = false;
     setResetCodeStatus('checking');
-    verifyPasswordResetCode(auth, oobCode)
+    checkActionCode(auth, oobCode).then(info => {
+      if (info.operation !== "PASSWORD_RESET") throw new Error("Invalid action");
+      return verifyPasswordResetCode(auth, oobCode);
+    })
       .then((verifiedEmail) => {
         if (cancelled) return;
+        if (auth.currentUser && auth.currentUser.email?.toLowerCase() !== verifiedEmail.toLowerCase()) {
+          setResetCodeStatus('invalid');
+          return;
+        }
         setResetTargetMasked(maskEmailAddress(verifiedEmail));
         setResetCodeStatus('valid');
       })
@@ -121,32 +133,15 @@ export function EnhancedAuthView({
     };
   }, [route, oobCode, actionMode]);
 
-  useEffect(() => {
-    if (route === '/verify' && oobCode && actionMode === 'verifyEmail') {
-      applyActionCode(auth, oobCode)
-        .then(async () => {
-          if (auth.currentUser) {
-            await auth.currentUser.reload();
-            await auth.currentUser.getIdToken(true);
-            await apiCommand('syncEmailVerification', {});
-          }
-          setNotice({ tone: 'success', heading: 'Email verified', body: 'Your account email is now verified. You can create your pass and check in.' });
-          window.history.replaceState({}, '', '/verify');
-        })
-        .catch(() => {
-          setNotice({ tone: 'blocked', heading: 'This verification link expired or was already used', body: 'Request a fresh link below.' });
-        });
-    }
-  }, [route, oobCode, actionMode]);
-
   async function handleSignIn(e: React.FormEvent) {
     e.preventDefault();
     setBusy(true);
     setNotice(null);
     try {
+      sessionStorage.setItem('kwik.once', String(useOnce));
       await setPersistence(auth, useOnce ? browserSessionPersistence : browserLocalPersistence);
       const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
-      if (!useOnce && cred.user.email) {
+      if (remember && !useOnce && cred.user.email) {
         saveRememberedAccount(cred.user.email, cred.user.displayName ?? '');
       }
       onSignedIn(useOnce);
@@ -170,18 +165,14 @@ export function EnhancedAuthView({
     setBusy(true);
     setNotice(null);
     try {
+      sessionStorage.setItem('kwik.once', String(useOnce));
       await setPersistence(auth, useOnce ? browserSessionPersistence : browserLocalPersistence);
       const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
-      const boot = await apiCommand('bootstrapAccount', { deviceLabel: 'Web browser', isEphemeral: useOnce });
-      if (!boot.ok) {
-        setNotice({ tone: 'waiting', heading: 'Account needs review', body: boot.message });
-      }
-      try {
-        await sendEmailVerification(cred.user);
-      } catch {
-        // Emulator mailbox may not require SMTP; still show /verify screen!
-      }
-      onSignedIn(useOnce);
+      const user = cred.user;
+      const result = await sendVerification(user);
+      if (auth.currentUser?.uid !== user.uid) return;
+      if (name.trim()) await updateProfile(user, { displayName: name.trim() }).catch(() => {});
+      sessionStorage.setItem('kwik.send.' + user.uid, JSON.stringify({result, time: Date.now()}));
       onNavigate('/verify');
     } catch {
       // Enumeration-safe generic message (A6, 06.3, 11.1)
@@ -200,17 +191,18 @@ export function EnhancedAuthView({
     setBusy(true);
     setNotice(null);
     try {
-      await sendPasswordResetEmail(auth, email.trim());
-    } catch {
-      // Always return neutral message to prevent account enumeration (06.5)!
-    } finally {
-      setBusy(false);
-      setNotice({
-        tone: 'success',
-        heading: 'Check your email',
-        body: 'If an eligible account exists for this address, a single-use password reset link has been sent.',
-      });
-    }
+      if (resetSent) return;
+      await sendPasswordResetEmail(auth, email.trim(), settings());
+    } catch (e) {
+      if ((e as {code?:string}).code !== 'auth/user-not-found') {
+        setNotice({tone:'waiting', heading:'Could not request a reset link', body:'Check your connection and try again later.'});
+        return;
+      }
+    } finally { setBusy(false); }
+    setEmail('');
+    setResetSent(true);
+    window.setTimeout(() => setResetSent(false), 60000);
+    setNotice({ tone: 'neutral', heading: 'If the account is eligible, check your inbox and spam folder.' });
   }
 
   async function handleResetSubmit(e: React.FormEvent) {
@@ -225,7 +217,8 @@ export function EnhancedAuthView({
       await confirmPasswordReset(auth, oobCode, password);
       setPassword('');
       setConfirmPw('');
-      window.history.replaceState({}, '', '/password/done');
+      if (auth.currentUser) await signOut(auth);
+      window.history.replaceState({resetComplete:true}, '', '/password/done');
       onNavigate('/password/done');
     } catch {
       setResetCodeStatus('invalid');
@@ -236,9 +229,9 @@ export function EnhancedAuthView({
   }
 
   return (
-    <div className="narrow-col stack-24">
+    <div className="narrow-col stack-24 access-panel">
       <div className="row-wrap" style={{ alignItems: 'center', gap: 10 }}>
-        <KwikMark size={32} />
+
         <div>
           <h1 style={{ fontSize: 28, margin: 0 }}>
             {route === '/signup'
@@ -251,7 +244,7 @@ export function EnhancedAuthView({
                     ? 'Password updated'
                     : route === '/recover'
                       ? 'Recover access'
-                      : 'One pass for campus'}
+                      : 'Welcome back'}
           </h1>
           <p className="support-text" style={{ margin: 0 }}>One pass. Quick entry. Your choice.</p>
         </div>
@@ -273,7 +266,7 @@ export function EnhancedAuthView({
 
       {route === '/password/done' ? (
         <div className="surface-block stack-12">
-          <StatusBanner tone="success" icon="tick" heading="Your password is updated" body="Old sessions are revoked. Sign in again with your new password." />
+          <StatusBanner tone="success" icon="tick" heading="Your password is updated" body="Sign in again with your new password." />
           <button type="button" className="btn btn-primary btn-full" onClick={() => onNavigate('/login')}>Back to sign in</button>
         </div>
       ) : route === '/password/reset' ? (
@@ -316,7 +309,7 @@ export function EnhancedAuthView({
             <label className="field-label" htmlFor="reset-email">Account email</label>
             <input id="reset-email" className="text-input" type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="email" required />
           </div>
-          <button type="submit" className="btn btn-primary btn-full" disabled={busy}>Send reset link</button>
+          <button type="submit" className="btn btn-primary btn-full" disabled={busy || resetSent}>{resetSent ? 'Link requested' : 'Send reset link'}</button>
           <div className="row-wrap">
             <button type="button" className="btn btn-quiet" onClick={() => onNavigate('/login')}>Back to sign in</button>
             <button type="button" className="btn btn-quiet" onClick={() => onNavigate('/recover')}>Lost college inbox?</button>
@@ -334,7 +327,11 @@ export function EnhancedAuthView({
       ) : route === '/signup' ? (
         <form onSubmit={handleSignUp} className="surface-block stack-12">
           <div className="field-group">
-            <label className="field-label" htmlFor="su-email">Email</label>
+            <label className="field-label" htmlFor="su-name">Name for attendance</label>
+              <input id="su-name" className="text-input" value={name} onChange={e => setName(e.target.value)} autoComplete="name" maxLength={100} required />
+            </div>
+            <div className="field-group">
+              <label className="field-label" htmlFor="su-email">Email</label>
             <input id="su-email" className="text-input" type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="email" required />
           </div>
           <div className="field-group">
@@ -375,7 +372,7 @@ export function EnhancedAuthView({
                   type="button"
                   className="list-row"
                   style={{ width: '100%', background: 'transparent', border: '1px solid var(--kwik-border)', borderRadius: 12, padding: 12, cursor: 'pointer', textAlign: 'left', color: 'var(--kwik-ink)' }}
-                  onClick={() => setEmail(acc.emailHint)}
+                  onClick={() => { setEmail(''); document.getElementById('si-email')?.focus(); setNotice({tone:'neutral',heading:'Enter your full email and password to sign in.'}); }}
                 >
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
                     <span className="pill">{acc.initials}</span>
@@ -388,7 +385,7 @@ export function EnhancedAuthView({
           )}
 
           <form onSubmit={handleSignIn} className="surface-block stack-12">
-            <h2>Sign in</h2>
+
             <p className="support-text" style={{ margin: 0 }}>
               Choose what each club receives at check-in. No club gets permanent access to your profile.
             </p>
@@ -406,11 +403,15 @@ export function EnhancedAuthView({
             </label>
             <label className="checkbox-row">
               <input type="checkbox" checked={useOnce} onChange={(e) => setUseOnce(e.target.checked)} />
-              <span>Use once (borrowed phone — ephemeral session)</span>
+              <span>Use once on a borrowed phone</span>
             </label>
+            {!useOnce && <label className="checkbox-row">
+              <input type="checkbox" checked={remember} onChange={e=>setRemember(e.target.checked)} />
+              Remember my masked email
+            </label>}
             <button type="submit" className="btn btn-primary btn-full" disabled={busy}>Sign in</button>
             <div className="row-wrap">
-              <button type="button" className="btn btn-secondary" onClick={() => onNavigate('/signup')}>Continue with email (new)</button>
+              <button type="button" className="btn btn-secondary" onClick={() => onNavigate('/signup')}>Create account</button>
               <button type="button" className="btn btn-quiet" onClick={() => onNavigate('/password/request')}>Forgot password?</button>
             </div>
           </form>
@@ -421,9 +422,10 @@ export function EnhancedAuthView({
               <input id="lookup-code" className="text-input" placeholder="GITCLOUD or MGITWORK" value={eventCodeInput} onChange={(e) => setEventCodeInput(e.target.value)} style={{ flex: 1 }} />
               <button type="button" className="btn btn-secondary" onClick={() => eventCodeInput.trim() && onOpenEventLookup(eventCodeInput.trim())}>Preview event</button>
             </div>
-            <p className="muted-text" style={{ margin: 0 }}>
-              Demo accounts (password: <code>kwik-demo-pass-2026</code>): <code>asha.mgit@example.invalid</code>, <code>verifier.mgit@example.invalid</code>, <code>mgit.lead@example.invalid</code>, <code>asha.login@example.invalid</code>
-            </p>
+            {isDemo && <details className="demo-accounts"><summary>Local demo accounts</summary>
+              <p>Only for the Firebase emulator. Use the demo password from README.</p>
+              {['asha.mgit','verifier.mgit','mgit.lead','asha.login'].map(id => <button className="btn btn-quiet" key={id} onClick={() => {setEmail(id+'@example.invalid'); document.getElementById('si-pw')?.focus();}}>{id}</button>)}
+            </details>}
           </div>
         </div>
       )}
@@ -443,36 +445,53 @@ export function VerifyEmailView({
   onVerified: () => void;
   onSignOut: () => void;
 }) {
-  const [status, setStatus] = useState<string | null>(null);
+  const [status, setStatus] = useState('');
   const [busy, setBusy] = useState(false);
+  const [seconds, setSeconds] = useState(0);
+  const checking = React.useRef(false);
+  const key = 'kwik.send.' + user.uid;
+  useEffect(() => {
+    let observed = 0;
+    const tick = () => {
+      const raw = sessionStorage.getItem(key);
+      if (!raw) return;
+      const send = JSON.parse(raw) as { time:number; result:string };
+      if (send.time !== observed && Date.now() - send.time < 60000) setStatus(send.result);
+      observed = send.time;
+      setSeconds(Math.max(0, Math.ceil((observed + 60000 - Date.now()) / 1000)));
+    };
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    const resume = () => { if (!document.hidden) void checkAgain(); };
+    document.addEventListener('visibilitychange', resume);
+    return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', resume); };
+  }, [user.uid]);
 
   async function checkAgain() {
+    if (checking.current || auth.currentUser !== user) return;
+    checking.current = true;
     setBusy(true);
-    setStatus(null);
     try {
       await user.reload();
       await user.getIdToken(true);
-      const res = await apiCommand<{ emailVerified: boolean }>('syncEmailVerification', {});
-      if (res.data?.emailVerified) {
+      if (auth.currentUser !== user) return;
+      const res = await apiCommand<{emailVerified:boolean}>('syncEmailVerification', {});
+      if (res.ok && res.data?.emailVerified && user.emailVerified && auth.currentUser === user) {
+        sessionStorage.removeItem(key);
         onVerified();
-      } else {
-        setStatus('Still waiting for verification. Open the link in your email inbox, then tap Check verification again.');
-      }
-    } finally {
-      setBusy(false);
-    }
+      } else setStatus(res.ok ? 'Still waiting. Open your email link, then check again.' : res.message);
+    } catch { setStatus('Could not refresh your account. Reconnect or sign in again.'); }
+    finally { checking.current = false; setBusy(false); }
   }
 
   async function resend() {
+    if (busy || seconds) return;
     setBusy(true);
-    try {
-      await sendEmailVerification(user);
-      setStatus('A fresh verification link was requested.');
-    } catch {
-      setStatus('Wait a minute before requesting another link.');
-    } finally {
-      setBusy(false);
-    }
+    const result = await sendVerification(user);
+    sessionStorage.setItem(key, JSON.stringify({result, time:Date.now()}));
+    setStatus(result);
+    setSeconds(60);
+    setBusy(false);
   }
 
   return (
@@ -481,7 +500,7 @@ export function VerifyEmailView({
       <StatusBanner
         tone="waiting"
         icon="clock"
-        heading={`Waiting for ${maskEmailAddress(user.email)}`}
+        heading={`Waiting for ${user.email}`}
         body="A verified email is required before kwik issues your first active pass. You will not be asked again on normal launches."
       />
       {status && <StatusBanner tone="neutral" icon="help" heading={status} />}
@@ -489,11 +508,11 @@ export function VerifyEmailView({
         <button type="button" className="btn btn-primary btn-full" disabled={busy} onClick={() => void checkAgain()}>
           Check verification
         </button>
-        <button type="button" className="btn btn-secondary btn-full" disabled={busy} onClick={() => void resend()}>
-          Resend verification email
+        <button type="button" className="btn btn-secondary btn-full" disabled={busy || seconds > 0} onClick={() => void resend()}>
+          {seconds > 0 ? `Resend in ${seconds}s` : 'Resend verification email'}
         </button>
         <button type="button" className="btn btn-quiet btn-full" onClick={onSignOut}>
-          Change email / switch account
+          Switch account
         </button>
       </div>
     </div>
@@ -533,12 +552,13 @@ export function SecurityView({
         setMsg(res.message);
         return;
       }
-      setPendingOpId(res.data?.changeOperationId ?? null);
       try {
-        await verifyBeforeUpdateEmail(user, newEmail.trim());
+        await verifyBeforeUpdateEmail(user, newEmail.trim(), settings());
       } catch {
-        // Emulator notice
+        setMsg('Could not request the email change. Your current login still works. Check your connection and retry.');
+        return;
       }
+      setPendingOpId(res.data?.changeOperationId ?? null);
       setMsg(res.message);
       setCurrentPw('');
     } catch {
@@ -547,22 +567,34 @@ export function SecurityView({
   }
 
   async function handleFinalizeEmailChange() {
-    await user.reload();
-    await user.getIdToken(true);
+    try {
+      await user.reload();
+      await user.getIdToken(true);
+    } catch { setMsg('Sign in with your verified address to refresh this session.'); return; }
     const res = await apiCommand('finalizeEmailChange', { changeOperationId: pendingOpId ?? '' });
     setMsg(res.message);
   }
 
   async function handlePasswordResetTrigger() {
     if (!user.email) return;
-    await sendPasswordResetEmail(auth, user.email);
-    setMsg(`Sent a single-use password change link to ${maskEmailAddress(user.email)}.`);
+    try {
+      await reauthenticateWithCredential(user, EmailAuthProvider.credential(user.email, currentPw));
+      await sendPasswordResetEmail(auth, user.email, settings());
+      setMsg('Password link requested. Check your inbox.');
+    } catch { setMsg('Check your current password and connection. The request could not be completed.'); }
+    finally { setCurrentPw(''); }
   }
 
   async function handleSignOutEverywhere() {
-    const res = await apiCommand('revokeSessions', { scope: 'everywhere' });
-    setMsg(res.message);
-    onSignedOutEverywhere();
+    if (!user.email || !window.confirm('End all sessions including this one?')) return;
+    try {
+      await reauthenticateWithCredential(user, EmailAuthProvider.credential(user.email, currentPw));
+      const res = await apiCommand('revokeSessions', { scope: 'everywhere' });
+      if (!res.ok) { setMsg(res.message); return; }
+      await signOut(auth);
+      onSignedOutEverywhere();
+    } catch { setMsg('Check your current password and connection before signing out everywhere.'); }
+    finally { setCurrentPw(''); }
   }
 
   return (
@@ -578,7 +610,9 @@ export function SecurityView({
           </span>
         </div>
         <div className="support-text">{maskEmailAddress(user.email)} (separate from academic verification badge)</div>
-        <button type="button" className="btn btn-secondary btn-sm" onClick={() => void handlePasswordResetTrigger()}>
+        <label className="field-label" htmlFor="reauth-pw">Current password</label>
+        <input id="reauth-pw" className="text-input" type="password" autoComplete="current-password" value={currentPw} onChange={e=>setCurrentPw(e.target.value)} />
+        <button type="button" className="btn btn-secondary btn-sm" disabled={!currentPw} onClick={() => void handlePasswordResetTrigger()}>
           Send password change link
         </button>
       </div>
@@ -589,15 +623,14 @@ export function SecurityView({
           Changing your login keeps your UID, memberships, receipts, and certificate contact email unchanged.
         </p>
         <div className="field-group">
-          <label className="field-label" htmlFor="reauth-pw">Current password</label>
-          <input id="reauth-pw" className="text-input" type="password" value={currentPw} onChange={(e) => setCurrentPw(e.target.value)} required />
+          <p className="support-text">Confirm your current password above before sending a link.</p>
         </div>
         <div className="field-group">
           <label className="field-label" htmlFor="new-login-email">New login email</label>
           <input id="new-login-email" className="text-input" type="email" value={newEmail} onChange={(e) => setNewEmail(e.target.value)} required />
         </div>
         <div className="row-wrap">
-          <button type="submit" className="btn btn-primary" disabled={!newEmail.trim()}>Send verification</button>
+          <button type="submit" className="btn btn-primary" disabled={!currentPw || !newEmail.trim() || newEmail.trim().toLowerCase()===user.email?.toLowerCase()}>Send verification</button>
           {pendingOpId && (
             <>
               <button type="button" className="btn btn-secondary" onClick={() => void handleFinalizeEmailChange()}>Check again & finalize</button>
@@ -619,8 +652,8 @@ export function SecurityView({
 
       <div className="surface-block stack-12">
         <div className="row-between">
-          <h2>Active device sessions</h2>
-          <button type="button" className="btn btn-danger btn-sm" onClick={() => void handleSignOutEverywhere()}>
+          <h2>Recent sign-ins</h2>
+          <button type="button" className="btn btn-danger btn-sm" disabled={!currentPw} onClick={() => void handleSignOutEverywhere()}>
             Sign out everywhere
           </button>
         </div>
@@ -636,18 +669,8 @@ export function SecurityView({
                 <strong>{s.deviceLabel}</strong>
                 <div className="support-text">{s.isEphemeral ? 'Use-once session' : 'Remembered'} · {s.status}</div>
               </div>
-              {s.status === 'active' && (
-                <button
-                  type="button"
-                  className="btn btn-quiet btn-sm"
-                  onClick={async () => {
-                    await apiCommand('revokeSessions', { scope: 'device', sessionId: s.sessionId });
-                    setSessions((prev) => prev.map((x) => (x.sessionId === s.sessionId ? { ...x, status: 'revoked' } : x)));
-                  }}
-                >
-                  Revoke
-                </button>
-              )}
+              {s.sessionId === getActiveSessionId() && <span>This browser</span>}
+              <time>{new Date(s.lastSeenAtMs).toLocaleString()}</time>
             </div>
           ))
         )}

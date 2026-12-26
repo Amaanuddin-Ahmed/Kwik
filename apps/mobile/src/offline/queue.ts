@@ -282,7 +282,7 @@ export class OfflineQueueRepository {
       estimatedClockDriftMs: params.estimatedClockDriftMs,
       clockUncertain: params.clockUncertain,
       shiftReference: params.assignmentId.slice(-6).toUpperCase(),
-      ready: encryptedStorageActive && syntheticRoundTripOk && params.offlineMode !== 'none',
+      ready: encryptedStorageActive && syntheticRoundTripOk && params.offlineMode !== 'none' && !params.clockUncertain && params.lastServerHandshakeMs != null && params.lastServerHandshakeMs > 0 && params.assignmentExpiresAtMs > params.lastServerHandshakeMs,
       warnings,
     };
   }

@@ -160,7 +160,13 @@ export async function handleGetMyClubs(ctx: KwikServerContext, principal: AuthPr
     ctx.db.collection('memberships').where('uid', '==', principal.uid).get(),
   ]);
 
-  const allMemberships = memQs.docs.map((d) => d.data());
+  const allMemberships = await Promise.all(memQs.docs.map(async d=>{
+    const membership=d.data();
+    const club=await ctx.db.collection('clubs_private').doc(membership['clubId']).get();
+    const pending=club.get('pendingHandoverToUid')===principal.uid && membership['status']==='active' &&
+      (!membership['effectiveUntilMs'] || membership['effectiveUntilMs']>nowMs);
+    return {...membership,handoverPending:pending} as Record<string,unknown>;
+  }));
   const memberships = allMemberships.filter((m) => m['role'] === 'member');
   const roles = allMemberships.filter((m) => m['role'] !== 'member');
 
@@ -334,12 +340,17 @@ export async function handleReviewClubApplication(
   }
   await requireClubRole(ctx, principal.uid, app.clubId, ['owner', 'admin', 'lead']);
 
-  await appRef.update({
+  if (!['accepted','declined','needs_clarification'].includes(decision)) throw new ApiError(400,OUTCOME_CODES.INVALID_REQUEST,'Choose a review decision.');
+  await ctx.db.runTransaction(async tx=>{
+  const memberRef=ctx.db.collection('memberships').doc(app.clubId+'_'+app.applicantUid);
+  const [current,member] = await Promise.all([tx.get(appRef),tx.get(memberRef)]);
+  if (!['pending','needs_clarification'].includes(current.get('status'))) throw new ApiError(409,OUTCOME_CODES.CONFLICT,'Already reviewed.');
+  tx.update(appRef,{
     status: decision,
     updatedAtMs: nowMs,
   });
   // Store internal reviewer UID and private club log in a server-only doc (never owner-readable!)
-  await ctx.db.collection('clubClaims').doc(`note_${applicationId}`).set({
+  tx.set(ctx.db.collection('clubClaims').doc(`note_${applicationId}`),{
     kind: 'application_review_note',
     applicationId,
     clubId: app.clubId,
@@ -349,9 +360,9 @@ export async function handleReviewClubApplication(
     updatedAtMs: nowMs,
   });
 
-  if (decision === 'accepted') {
+  if (decision === 'accepted' && (!member.exists || member.get('role')==='member')) {
     const termUntilMs = nowMs + app.termMonths * 30 * 24 * 3600_000;
-    await ctx.db.collection('memberships').doc(`${app.clubId}_${app.applicantUid}`).set({
+    tx.set(memberRef,{
       id: `${app.clubId}_${app.applicantUid}`,
       clubId: app.clubId,
       clubName: app.clubName,
@@ -363,6 +374,7 @@ export async function handleReviewClubApplication(
     });
   }
 
+  });
   // Private decisionNote is NEVER leaked into the notification body (09.5)!
   await pushNotification(ctx, app.applicantUid, {
     kind: 'club_application',
@@ -426,7 +438,14 @@ export async function handleAppointOfficer(
   const clubSnap = await ctx.db.collection('clubs').doc(clubId).get();
   if (!clubSnap.exists) throw new ApiError(404, OUTCOME_CODES.NOT_FOUND, 'Club not found.');
 
-  await ctx.db.collection('memberships').doc(`${clubId}_${targetUid}`).set({
+  const targetRef=ctx.db.collection('memberships').doc(clubId+'_'+targetUid);
+  await ctx.db.runTransaction(async tx=>{
+    const member=await tx.get(targetRef);
+    if (member.get('role')==='owner' || targetUid===principal.uid || !Number.isFinite(effectiveUntilMs))
+      throw new ApiError(409,OUTCOME_CODES.FORBIDDEN,'Use an ownership handover for this role.');
+    if (member.get('status')!=='active' || (member.get('effectiveUntilMs') && member.get('effectiveUntilMs')<=nowMs))
+      throw new ApiError(409,OUTCOME_CODES.FORBIDDEN,'Select a current member.');
+    tx.set(targetRef,{
     id: `${clubId}_${targetUid}`,
     clubId,
     clubName: String(clubSnap.data()?.['name'] ?? clubId),
@@ -435,6 +454,7 @@ export async function handleAppointOfficer(
     status: effectiveUntilMs <= nowMs ? 'revoked' : 'active',
     effectiveFromMs: nowMs,
     effectiveUntilMs,
+    });
   });
 
   await writeAuditRecord(ctx, {
@@ -568,6 +588,8 @@ export async function handleClaimClub(
   if (!entrySnap.exists) throw new ApiError(404, OUTCOME_CODES.NOT_FOUND, 'Directory entry not found.');
   const entry = entrySnap.data() as DirectoryClubRecord;
 
+  if (!canJoinDirectoryEntry(entry) || !['campus_channel','faculty_letter','department_office'].includes(proofMethod))
+    throw new ApiError(409,OUTCOME_CODES.INVALID_REQUEST,'Choose a student club and institutional proof route.');
   const claimId = `ccl_${randomTokenBase64Url(7)}`;
   const doc: ClubClaimRecord = {
     claimId,
@@ -608,52 +630,54 @@ export async function handleManageWaitlist(
   const eventId = String(payload['eventId'] ?? '').trim();
   const sessionId = String(payload['sessionId'] ?? '').trim();
 
-  if (action === 'withdraw') {
-    const waitlistId = `${sessionId}_${principal.uid}`;
-    const ref = ctx.db.collection('waitlist').doc(waitlistId);
-    const snap = await ref.get();
-    if (!snap.exists || snap.data()?.['subjectUid'] !== principal.uid) {
-      throw new ApiError(404, OUTCOME_CODES.NOT_FOUND, 'Waitlist entry not found.');
-    }
-    await ref.update({ status: 'withdrawn', updatedAtMs: nowMs });
-    return makeResponse({
-      ok: true,
-      code: OUTCOME_CODES.CANCELLED,
-      operationId: opId,
-      serverTimeMs: nowMs,
-      message: 'Removed from waitlist.',
-    });
+  const eventRef=ctx.db.collection('events').doc(eventId);
+  const sessionRef=ctx.db.collection('sessions').doc(sessionId);
+  const waitlistId=sessionId+'_'+principal.uid;
+  const ref=ctx.db.collection('waitlist').doc(waitlistId);
+  if (!['join','withdraw','offer'].includes(action)) throw new ApiError(400,OUTCOME_CODES.INVALID_REQUEST,'Choose a waitlist action.');
+  if (action==='offer') {
+    const event=await eventRef.get();
+    if (!event.exists) throw new ApiError(404,OUTCOME_CODES.NOT_FOUND,'Unknown event.');
+    await requireClubRole(ctx,principal.uid,event.get('clubId'),['owner','admin','lead']);
   }
-
-  const sesSnap = await ctx.db.collection('sessions').doc(sessionId).get();
-  if (!sesSnap.exists) throw new ApiError(404, OUTCOME_CODES.NOT_FOUND, 'Session not found.');
-  const evSnap = await ctx.db.collection('events').doc(eventId).get();
-  const fifo = Boolean(evSnap.data()?.['policy']?.['fifoWaitlistRank']);
-
-  const waitlistId = `${sessionId}_${principal.uid}`;
-  const ref = ctx.db.collection('waitlist').doc(waitlistId);
-  const existing = await ctx.db.collection('waitlist').where('sessionId', '==', sessionId).where('status', '==', 'waiting').get();
-  const position = fifo ? existing.size + 1 : null;
-
-  const doc: WaitlistEntryRecord = {
-    waitlistId,
-    eventId,
-    sessionId,
-    subjectUid: principal.uid,
-    position,
-    status: 'waiting',
-    seatAlertsOptIn: Boolean(payload['seatAlertsOptIn']),
-    createdAtMs: nowMs,
-    updatedAtMs: nowMs,
-  };
-  await ref.set(doc);
-  return makeResponse({
-    ok: true,
-    code: OUTCOME_CODES.WAITLISTED,
-    operationId: opId,
-    serverTimeMs: nowMs,
-    message: position ? `You are on the waitlist at position #${position}.` : 'You are on the waitlist. We will notify you if a seat opens.',
-    data: { waitlist: doc },
+  return ctx.db.runTransaction(async tx=>{
+    const [ev,session,existing]=await Promise.all([tx.get(eventRef),tx.get(sessionRef),tx.get(ref)]);
+    const ses=session.data() as SessionRecord;
+    if (!ses || ses.eventId!==eventId || !ev.exists) throw new ApiError(400,OUTCOME_CODES.WRONG_SESSION,'Select a session in the event.');
+    if (action==='withdraw') {
+      if (!existing.exists || existing.get('status')!=='waiting') throw new ApiError(409,OUTCOME_CODES.CONFLICT,'No waiting entry. Check Discover for seat offers.');
+      tx.update(ref,{status:'withdrawn',updatedAtMs:nowMs});
+      return makeResponse({ok:true,code:OUTCOME_CODES.CANCELLED,operationId:opId,serverTimeMs:nowMs,message:'Removed from waitlist.'});
+    }
+    if (!ev.get('policy.waitlistEnabled') || ev.get('lifecycle')!=='live' || ['closed','cancelled'].includes(ses.status) || ses.entryCloseAtMs<=nowMs)
+      throw new ApiError(409,OUTCOME_CODES.INVALID_POLICY,'This waitlist is closed.');
+    if (action==='offer') {
+      const [queue,offers]=await Promise.all([
+        tx.get(ctx.db.collection('waitlist').where('sessionId','==',sessionId).where('status','==','waiting')),
+        tx.get(ctx.db.collection('seatOffers').where('sessionId','==',sessionId).where('status','==','active'))
+      ]);
+      const active=offers.docs.filter(d=>d.get('expiresAtMs')>nowMs);
+      if (ses.remainingSeats!=null && ses.remainingSeats<=active.length)
+        throw new ApiError(409,OUTCOME_CODES.SESSION_FULL,'No seats available for another offer.');
+      const first=queue.docs.sort((a,b)=>a.get('createdAtMs')-b.get('createdAtMs') || a.id.localeCompare(b.id))[0];
+      if (!first) throw new ApiError(404,OUTCOME_CODES.NOT_FOUND,'No waiting students.');
+      const offer=ctx.db.collection('seatOffers').doc();
+      tx.set(offer,{offerId:offer.id,waitlistId:first.id,subjectUid:first.get('subjectUid'),eventId,eventTitle:ev.get('title'),
+        sessionId,sessionName:ses.name,status:'active',createdAtMs:nowMs,expiresAtMs:Math.min(ses.entryCloseAtMs,nowMs+900000),decidedAtMs:null} satisfies SeatOfferRecord);
+      tx.update(first.ref,{status:'offered',updatedAtMs:nowMs});
+      return makeResponse({ok:true,code:OUTCOME_CODES.OK,operationId:opId,serverTimeMs:nowMs,message:'The next student can review their offer in Discover.'});
+    }
+    const pastOffer=existing.get('status')==='offered' ? await tx.get(ctx.db.collection('seatOffers').where('waitlistId','==',waitlistId).where('status','==','active')) : null;
+    const expired=pastOffer?.docs.every(d=>d.get('expiresAtMs')<=nowMs);
+    if (existing.exists && !expired && ['waiting','offered','claimed'].includes(existing.get('status')))
+      throw new ApiError(409,OUTCOME_CODES.CONFLICT,'Already waiting or offered a seat. Check Discover.');
+    const admitted=await tx.get(ctx.db.collection('attendance').doc(waitlistId));
+    if(admitted.exists) throw new ApiError(409,OUTCOME_CODES.CONFLICT,'Already attending.');
+    const doc:WaitlistEntryRecord={waitlistId,eventId,sessionId,subjectUid:principal.uid,position:null,status:'waiting',
+      seatAlertsOptIn:payload['seatAlertsOptIn']===true,createdAtMs:nowMs,updatedAtMs:nowMs};
+    pastOffer?.docs.forEach(d=>tx.update(d.ref,{status:'expired',decidedAtMs:nowMs}));
+    tx.set(ref,doc);
+    return makeResponse({ok:true,code:OUTCOME_CODES.WAITLISTED,operationId:opId,serverTimeMs:nowMs,message:'You are on the list. Check Discover for seat offers.',data:{waitlist:doc}});
   });
 }
 
@@ -666,6 +690,7 @@ export async function handleRespondSeatOffer(
   const nowMs = ctx.clock.nowMs();
   const offerId = String(payload['offerId'] ?? '').trim();
   const decision = String(payload['decision'] ?? 'claim') as 'claim' | 'decline';
+  if(!['decline','claim'].includes(decision))throw new ApiError(400,OUTCOME_CODES.INVALID_REQUEST,'Choose claim or decline.');
   const ref = ctx.db.collection('seatOffers').doc(offerId);
 
   return ctx.db.runTransaction(async (tx) => {
@@ -674,6 +699,10 @@ export async function handleRespondSeatOffer(
       throw new ApiError(404, OUTCOME_CODES.NOT_FOUND, 'Seat offer not found.');
     }
     const offer = snap.data() as SeatOfferRecord;
+    const waitingRef=ctx.db.collection('waitlist').doc(offer.waitlistId);
+    const [waiting,event] = await Promise.all([tx.get(waitingRef),tx.get(ctx.db.collection('events').doc(offer.eventId))]);
+    if(waiting.get('subjectUid')!==principal.uid || waiting.get('status')!=='offered' || event.get('lifecycle')!=='live')
+      throw new ApiError(409,OUTCOME_CODES.CONFLICT,'Offer no longer available.');
     if (offer.status !== 'active') {
       return makeResponse({
         ok: false,
@@ -685,6 +714,7 @@ export async function handleRespondSeatOffer(
     }
     if (offer.expiresAtMs <= nowMs) {
       tx.update(ref, { status: 'expired', decidedAtMs: nowMs });
+      tx.update(waitingRef,{status:'expired',updatedAtMs:nowMs});
       return makeResponse({
         ok: false,
         code: OUTCOME_CODES.OFFER_EXPIRED,
@@ -695,19 +725,21 @@ export async function handleRespondSeatOffer(
     }
     if (decision === 'decline') {
       tx.update(ref, { status: 'declined', decidedAtMs: nowMs });
+      tx.update(waitingRef,{status:'withdrawn',updatedAtMs:nowMs});
       return makeResponse({
         ok: true,
         code: OUTCOME_CODES.DECLINED,
         operationId: opId,
         serverTimeMs: nowMs,
-        message: 'Seat offer declined. Passed to the next waiting student.',
+        message: 'Seat offer declined.',
       });
     }
     const sesRef = ctx.db.collection('sessions').doc(offer.sessionId);
     const sesSnap = await tx.get(sesRef);
     const ses = sesSnap.data() as SessionRecord;
-    if (ses.remainingSeats != null && ses.remainingSeats <= 0) {
+    if (!ses || ses.eventId!==offer.eventId || ['closed','cancelled'].includes(ses.status) || nowMs>=ses.entryCloseAtMs || (ses.remainingSeats != null && ses.remainingSeats <= 0)) {
       tx.update(ref, { status: 'expired', decidedAtMs: nowMs });
+      tx.update(waitingRef,{status:'expired',updatedAtMs:nowMs});
       return makeResponse({
         ok: false,
         code: OUTCOME_CODES.SESSION_FULL,
@@ -716,12 +748,16 @@ export async function handleRespondSeatOffer(
         message: 'The seat was no longer available.',
       });
     }
+    if ((await tx.get(ctx.db.collection('attendance').doc(offer.sessionId+'_'+principal.uid))).exists)
+      throw new ApiError(409,OUTCOME_CODES.CONFLICT,'Already attending.');
     tx.update(ref, { status: 'claimed', decidedAtMs: nowMs });
+    tx.update(waitingRef,{status:'claimed',updatedAtMs:nowMs});
     if (ses.remainingSeats != null) {
       tx.update(sesRef, { remainingSeats: ses.remainingSeats - 1, revision: (ses.revision ?? 1) + 1 });
     }
     tx.set(ctx.db.collection('registrations').doc(`${offer.sessionId}_${principal.uid}`), {
       registrationId: `${offer.sessionId}_${principal.uid}`,
+      reservedSeat:true,
       eventId: offer.eventId,
       sessionId: offer.sessionId,
       claimedByUid: principal.uid,

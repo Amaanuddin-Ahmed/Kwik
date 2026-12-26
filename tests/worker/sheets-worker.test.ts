@@ -204,6 +204,7 @@ test('GoogleSheetsAdapter contract test verifies drive.file PKCE URL, RAW ValueI
     clientId: 'dummy-client-id', redirectUri: 'https://api.example.invalid/cb', state: 'st1', codeChallenge,
   }));
   assert.ok((authUrl.searchParams.get('scope') ?? '').includes('drive.file'));
+  assert.equal(authUrl.searchParams.get('scope'),'openid email https://www.googleapis.com/auth/drive.file');
   assert.equal(authUrl.searchParams.get('code_challenge_method'), 'S256');
   assert.equal(authUrl.searchParams.get('access_type'), 'offline');
 
@@ -233,4 +234,64 @@ test('GoogleSheetsAdapter contract test verifies drive.file PKCE URL, RAW ValueI
     () => adapter.readRange({ credentialRef: 'c1', spreadsheetId: 'sp1', sheetTabId: 1, sheetTabTitle: 'A', startRow: 2, endRow: 2, columnCount: 7 }),
     (err: { code?: string }) => err.code === 'RATE_LIMITED'
   );
+});
+
+test('Drive destination requires exact tab identity and complete private permissions',async()=>{
+  let permissions:object = {permissions:[{type:'user',role:'owner'}]};
+  let denied=false;
+  const adapter=new GoogleSheetsAdapter({
+    tokens:{getAccessToken:async()=>({accountEmail:'owner@example.invalid',accessToken:'test'})},
+    fetchImpl:async url=>denied?new Response('{}',{status:401}):Response.json(
+      String(url).includes('permissions')?permissions:
+        {spreadsheetId:'sp',properties:{title:'Register'},sheets:[{properties:{sheetId:0,title:'Renamed'}}]})
+  });
+  const dest={credentialRef:'test',spreadsheetId:'sp',sheetTabId:0,sheetTabTitle:'Original'};
+  assert.equal((await adapter.inspectDestination(dest)).sheetTabTitle,'Renamed');
+  await assert.rejects(adapter.inspectDestination({...dest,sheetTabId:1,sheetTabTitle:'Renamed'}),(e:{code?:string})=>e.code==='TAB_MISSING');
+  permissions={permissions:[{type:'domain'}]};
+  assert.equal((await adapter.inspectDestination(dest)).sharingStatus,'public_warning');
+  permissions={nextPageToken:'more',permissions:[{type:'user'}]};
+  assert.equal((await adapter.inspectDestination(dest)).sharingStatus,'unknown');
+  permissions={};
+  assert.equal((await adapter.inspectDestination(dest)).sharingStatus,'unknown');
+  denied=true;
+  await assert.rejects(adapter.inspectDestination(dest),(e:{code?:string})=>e.code==='REVOKED');
+});
+
+test('D02 and D06: independent identical events, wrong-account pause and five held deliveries',async()=>{
+  const sink=new LocalTestSinkAdapter({env:'test'});
+  const create=async(key:string)=>{
+    const email=key+'@example.invalid';
+    const meta=await sink.createSpreadsheet({credentialRef:email,title:'Same workshop',tabTitle:'Attendance',headers:FULL_MANAGED_HEADERS});
+    const destinationKey='dest_'+key;
+    const mem=makeMemoryWorkerStore({destinationKey,clubId:'club_'+key,eventId:'ev_'+key,
+      spreadsheetId:meta.spreadsheetId,sheetTabId:meta.sheetTabId,sheetTabTitle:meta.sheetTabTitle,
+      credentialRef:email,expectedAccountEmail:email,headers:FULL_MANAGED_HEADERS,status:'connected',destinationRevision:1,nextRowPointer:2});
+    const send=async(n:number)=>{
+      const attendanceId=key+'_'+n,localRowRef='kw-'+key+'-'+n;
+      mem.desired.set(attendanceId,{attendanceId,localRowRef,sessionName:'Main',timestampIsoWithOffset:'2026-12-26T12:00:00+05:30',
+        attendanceStatus:'confirmed',currentRevision:1,approvedFields:['name'],approvedValues:{name:'Student '+n},suppressed:false});
+      return processExportJob({store:mem.store,adapter:sink,nowMs:Date.now(),job:{jobId:'j_'+attendanceId,destinationKey,
+        eventId:'ev_'+key,sessionId:'session_'+key,attendanceId,localRowRef,action:'upsert',desiredRevision:1,attempts:0,status:'pending',lastErrorCode:null}});
+    };
+    const rows=()=>Object.entries(sink.snapshotSpreadsheet(meta.spreadsheetId)!.tabs[0]!.rows).filter(([k])=>k!=='1').map(([,v])=>v);
+    return {send,rows,meta,mem,destinationKey,email};
+  };
+  const a=await create('first'),b=await create('second');
+  for(let n=1;n<=5;n++)assert.equal((await a.send(n)).ok,true);
+  sink.setRevoked(a.meta.spreadsheetId,true);
+  for(let n=6;n<=10;n++){
+    const [bad,good]=await Promise.all([a.send(n),b.send(n)]);
+    assert.equal(bad.ok,false);assert.equal(good.ok,true);
+  }
+  assert.equal(a.mem.desired.size,10);assert.equal(a.rows().length,5);assert.equal(b.rows().length,5);
+  sink.setRevoked(a.meta.spreadsheetId,false);
+  await a.mem.store.updateIntegration(a.destinationKey,{status:'connected',expectedAccountEmail:b.email});
+  assert.equal((await a.send(6)).code,OUTCOME_CODES.RECONNECT_NEEDED);
+  assert.equal(a.rows().length,5);
+  await a.mem.store.updateIntegration(a.destinationKey,{status:'connected',expectedAccountEmail:a.email});
+  for(let n=6;n<=10;n++)assert.equal((await a.send(n)).ok,true);
+  assert.equal(a.rows().length,10);assert.equal(b.rows().length,5);
+  assert.equal(new Set(a.rows().map(row=>row[1])).size,10);
+  for(const row of a.rows())assert.deepEqual(row.slice(2,7),['','','','','']);
 });

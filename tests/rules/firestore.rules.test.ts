@@ -40,11 +40,14 @@ test('Firestore rules: default deny, zero direct client writes, owner isolation,
   });
 
   const anonDb = testEnv.unauthenticatedContext().firestore();
-  const ashaDb = testEnv.authenticatedContext('stu_asha').firestore();
-  const raviDb = testEnv.authenticatedContext('stu_ravi').firestore();
-  const karanDb = testEnv.authenticatedContext('vol_karan').firestore();
-  const arjunDb = testEnv.authenticatedContext('rev_arjun').firestore();
+  const ashaDb = testEnv.authenticatedContext('stu_asha', { email_verified: true }).firestore();
+  const raviDb = testEnv.authenticatedContext('stu_ravi', { email_verified: true }).firestore();
+  const karanDb = testEnv.authenticatedContext('vol_karan', { email_verified: true }).firestore();
+  const arjunDb = testEnv.authenticatedContext('rev_arjun', { email_verified: true }).firestore();
 
+  const unverified = testEnv.authenticatedContext('stu_asha', { email_verified: false }).firestore();
+  await assertFails(getDoc(doc(unverified, 'profiles/stu_asha')));
+  await assertFails(getDocs(collection(unverified, 'inboxProjections/stu_asha/items')));
   // Unauthenticated reads strictly denied everywhere
   await assertFails(getDoc(doc(anonDb, 'profiles/stu_asha')));
   await assertFails(getDoc(doc(anonDb, 'publicEvents/GITCLOUD')));
@@ -100,8 +103,8 @@ test('Firestore rules (v2 MGIT edition): all 15 new collections enforce least-pr
   });
 
   const anonDb = testEnv.unauthenticatedContext().firestore();
-  const ashaDb = testEnv.authenticatedContext('stu_asha').firestore();
-  const raviDb = testEnv.authenticatedContext('stu_ravi').firestore();
+  const ashaDb = testEnv.authenticatedContext('stu_asha', { email_verified: true }).firestore();
+  const raviDb = testEnv.authenticatedContext('stu_ravi', { email_verified: true }).firestore();
 
   // Directory readable by signed-in users only, zero client writes
   await assertFails(getDoc(doc(anonDb, 'clubsDirectory/mgit-001')));

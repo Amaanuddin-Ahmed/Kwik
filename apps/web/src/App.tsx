@@ -14,11 +14,13 @@ import type {
   PublicEventPreview,
   ScannerOutcomeProjection,
 } from '@kwik/contracts';
-import { apiGet, auth, CLIENT_ENV, db, setActiveSessionId, signOut, type User } from './lib/client.js';
+import { EmailAction, isDemo } from './views/EmailAction.js';
+import { apiCommand, apiGet, auth, CLIENT_ENV, db, setActiveSessionId, signOut, type User } from './lib/client.js';
 import { Icon, KwikMark } from './components/Icons.js';
 import { StatusBanner } from './components/UiPrimitives.js';
 import {
   HistoryView,
+  ProfileEditorView,
   LiveApprovalModal,
   PassView,
   SettingsView,
@@ -47,6 +49,9 @@ function normalizePath(pathname: string): string {
 }
 
 export function App() {
+  const [readyUid, setReadyUid] = useState<string | null>(null);
+  const [authError, setAuthError] = useState('');
+  const [attempt, setAttempt] = useState(0);
   const [route, setRoute] = useState<string>(() => normalizePath(window.location.pathname));
   const [selectedClubKey, setSelectedClubKey] = useState<string | null>(null);
   const [user, setUser] = useState<User | null>(null);
@@ -81,6 +86,7 @@ export function App() {
   const navigate = useCallback((path: string) => {
     const clean = normalizePath(path);
     setRoute(clean);
+    if (clean !== '/password/reset' && clean !== '/password/done') setGlobalNotice(null);
     if (window.location.pathname !== clean) {
       window.history.pushState({}, '', clean);
     }
@@ -101,8 +107,11 @@ export function App() {
   }, [textScale]);
 
   const loadEventPreview = useCallback(async (code: string) => {
+    if (!/^[A-Za-z0-9-]{1,64}$/.test(code)) { setGlobalNotice('Check the event code.'); return; }
+    setEventPreview(null);
     const res = await apiGet<{ preview: PublicEventPreview }>(`/v1/public/events/${encodeURIComponent(code)}`, { public: true });
     if (res.ok && res.data?.preview) {
+      sessionStorage.setItem('kwik.invite', JSON.stringify({code:res.data.preview.eventCode,until:Date.now()+30*60_000}));
       setEventPreview(res.data.preview);
       setGlobalNotice(null);
     } else {
@@ -129,6 +138,10 @@ export function App() {
     if (evMatch?.[1]) {
       void loadEventPreview(evMatch[1]);
     }
+    if (!evMatch && ['/login','/signup','/verify','/auth/action'].includes(location.pathname)) {
+      const invite = JSON.parse(sessionStorage.getItem('kwik.invite') || 'null');
+      if (invite?.until > Date.now()) void loadEventPreview(invite.code);
+    }
     const clubMatch = window.location.pathname.match(/^\/clubs\/([A-Za-z0-9-]+)$/);
     if (clubMatch?.[1]) {
       setSelectedClubKey(clubMatch[1]);
@@ -150,6 +163,10 @@ export function App() {
     setIsCampusVerifier(false);
     setVerifierInstitutions([]);
     setScannerProjections([]);
+    setReadyUid(null);
+    setGlobalNotice(null);
+    setSwitchGuardOpen(false);
+    setMode('attend');
     setActiveSessionId(null);
   }, []);
 
@@ -171,6 +188,10 @@ export function App() {
     ]);
     // Ignore stale callback if account switched mid-flight (K13)!
     if (sessionGenRef.current !== gen || auth.currentUser?.uid !== activeUid) return;
+    if (!profRes.ok || !wsRes.ok || !histRes.ok) {
+      setAuthError([profRes, histRes, wsRes].find(r => !r.ok)?.message ?? 'Unable to load your account.');
+      return;
+    }
     if (profRes.ok && profRes.data) setProfile(profRes.data.profile);
     if (histRes.ok && histRes.data) {
       setAttendance(histRes.data.attendance);
@@ -194,13 +215,40 @@ export function App() {
       clearAccountState();
       setUser(nextUser);
       setAuthReady(true);
-      if (nextUser) void refreshAuthedData();
+      setAuthError('');
+      if (!nextUser) return;
+      const gen = sessionGenRef.current;
+      const current = () => sessionGenRef.current === gen && auth.currentUser === nextUser;
+      void (async () => {
+        await nextUser.reload();
+        await nextUser.getIdToken(true);
+        if (!current()) return;
+        const sessionKey = 'kwik.session.' + nextUser.uid;
+        setActiveSessionId(sessionStorage.getItem(sessionKey));
+        const boot = await apiCommand<{sessionId:string;account:{emailVerified:boolean}}>('bootstrapAccount', {
+          deviceLabel:'Web browser', isEphemeral:sessionStorage.getItem('kwik.once') === 'true'
+        });
+        if (!current()) return;
+        if (!boot.ok || !boot.data) {
+          sessionStorage.removeItem(sessionKey);
+          setAuthError(boot.message);
+          return;
+        }
+        setActiveSessionId(boot.data.sessionId);
+        sessionStorage.setItem(sessionKey, boot.data.sessionId);
+        if (!nextUser.emailVerified || !boot.data.account.emailVerified) {
+          setReadyUid(nextUser.uid);
+          return;
+        }
+        await refreshAuthedData();
+        if (current()) setReadyUid(nextUser.uid);
+      })().catch(() => { if (current()) setAuthError('Could not refresh your account. Check your connection and try again.'); });
     });
-  }, [clearAccountState, refreshAuthedData]);
+  }, [clearAccountState, refreshAuthedData, attempt]);
 
   // Scoped Firestore listeners torn down synchronously on UID change
   useEffect(() => {
-    if (!user) return;
+    if (!user?.emailVerified || user.uid !== readyUid || authError) return;
     const capturedUid = user.uid;
     const capturedGen = sessionGenRef.current;
 
@@ -232,16 +280,28 @@ export function App() {
       unsubInbox();
       unsubScan();
     };
-  }, [user?.uid]);
+  }, [user?.uid, readyUid, authError]);
+
+  function endSession() {
+    sessionGenRef.current += 1;
+    clearAccountState();
+    setSelectedClubKey(null);
+    setEventPreview(null);
+    sessionStorage.removeItem('kwik.invite');
+    if (user) {
+      sessionStorage.removeItem('kwik.session.' + user.uid);
+      sessionStorage.removeItem('kwik.send.' + user.uid);
+    }
+    sessionStorage.removeItem('kwik.once');
+    void signOut(auth).then(() => location.replace('/login')).catch(() => setAuthError('Could not sign out. Retry before handing over this device.'));
+  }
 
   function requestSignOutOrSwitch() {
     if (pendingScansCount > 0) {
       setSwitchGuardOpen(true);
       return;
     }
-    sessionGenRef.current += 1;
-    clearAccountState();
-    void signOut(auth).then(() => navigate('/login'));
+    endSession();
   }
 
   const isPublicAuthRoute =
@@ -250,7 +310,7 @@ export function App() {
     route === '/signup' ||
     route === '/password/request' ||
     route === '/password/reset' ||
-    route === '/password/done' ||
+    (route === '/password/done' && history.state?.resetComplete === true) ||
     route === '/recover';
 
   const isEventDetailRoute = /^\/(?:e|events)\/[A-Za-z0-9-]+$/.test(route);
@@ -263,8 +323,8 @@ export function App() {
         <div className="env-strip" role="note">
           <Icon name="warning" size={14} />
           <span>
-            Development mode · {CLIENT_ENV.projectId} ·{' '}
-            {apiHealth?.ok ? (apiHealth.isMock ? 'Local Test Sink (not real Google Sheets)' : 'Google Sheets active') : 'Backend offline'}
+            {isDemo ? 'Local demo' : 'Staging'} ·{' '}
+            {!apiHealth ? 'Checking service…' : apiHealth.ok ? (apiHealth.isMock ? 'Test register only' : 'Google Sheets adapter') : 'Backend offline'}
           </span>
         </div>
       )}
@@ -272,12 +332,12 @@ export function App() {
       <header className="topbar">
         <div className="topbar-inner">
           <button type="button" className="brand-btn" onClick={() => navigate('/home')} aria-label="kwik home">
-            <KwikMark size={28} />
+            <KwikMark size={36} />
             <span translate="no">kwik</span>
           </button>
 
           <nav className="nav-row" aria-label="Main navigation">
-            {user && (
+            {user?.emailVerified && readyUid === user.uid && !authError && (
               <>
                 <button type="button" className={`btn btn-sm ${route === '/home' ? 'btn-primary' : 'btn-quiet'}`} onClick={() => navigate('/home')}>Home</button>
                 <button type="button" className={`btn btn-sm ${route === '/pass' ? 'btn-primary' : 'btn-quiet'}`} onClick={() => navigate('/pass')}>My pass</button>
@@ -292,9 +352,9 @@ export function App() {
                 </button>
               </>
             )}
-            <button type="button" className="btn btn-quiet btn-sm" onClick={() => navigate(route === '/gallery' ? '/home' : '/gallery')}>
+            {isDemo && <button type="button" className="btn btn-quiet btn-sm" onClick={() => navigate(route === '/gallery' ? '/home' : '/gallery')}>
               Gallery
-            </button>
+            </button>}
             <button
               type="button"
               className="btn btn-quiet btn-sm"
@@ -314,13 +374,21 @@ export function App() {
           </div>
         )}
 
-        {route === '/gallery' ? (
+        {isDemo && route === '/gallery' ? (
           <GalleryView onNavigate={navigate} />
         ) : route === '/support' ? (
           <SupportView onNavigate={navigate} />
         ) : !authReady ? (
           <div className="narrow-col"><p>Loading…</p></div>
-        ) : !user || isPublicAuthRoute ? (
+        ) : route === '/auth/action' ? (
+          <EmailAction key={user?.uid} user={user} onDone={() => location.replace(user ? '/verify' : '/login')} />
+        ) : user && authError && route !== '/password/reset' ? (
+          <div className="narrow-col stack-16"><h1>Account unavailable</h1><p role="alert">{authError}</p>
+            <button className="btn btn-primary" onClick={()=>setAttempt(n=>n+1)}>Retry</button>
+            <button className="btn btn-secondary" onClick={endSession}>Sign out</button></div>
+        ) : user && readyUid !== user.uid && !route.startsWith('/password/') ? (
+          <div className="narrow-col" role="status">Checking your account…</div>
+        ) : !user || route === '/password/reset' || route === '/password/request' || route === '/recover' ? (
           isEventDetailRoute && eventPreview && !user ? (
             <div className="stack-24">
               <EventDetailCard event={eventPreview} onPreparePass={() => navigate('/login')} />
@@ -337,6 +405,7 @@ export function App() {
             </div>
           ) : (
             <EnhancedAuthView
+              key={route}
               route={isPublicAuthRoute ? route : '/login'}
               eventPreview={eventPreview}
               onNavigate={navigate}
@@ -347,15 +416,15 @@ export function App() {
               }}
             />
           )
-        ) : !user.emailVerified && route === '/verify' ? (
-          <VerifyEmailView
-            user={user}
-            onVerified={() => {
-              void refreshAuthedData();
-              navigate('/profile');
-            }}
-            onSignOut={requestSignOutOrSwitch}
-          />
+        ) : !user.emailVerified && route !== '/security' ? (
+          <div className="stack-12">
+            <VerifyEmailView user={user} onVerified={() => {
+              setReadyUid(null);
+              setAttempt(n => n + 1);
+              navigate(eventPreview ? '/events/' + eventPreview.eventCode : '/profile');
+            }} onSignOut={requestSignOutOrSwitch} />
+            <button className="btn btn-quiet" onClick={() => navigate('/security')}>Change login email</button>
+          </div>
         ) : route === '/security' ? (
           <SecurityView user={user} onSignedOutEverywhere={() => navigate('/login')} />
         ) : route === '/account/delete' ? (
@@ -375,13 +444,18 @@ export function App() {
             }}
           />
         ) : isEventDetailRoute && eventPreview ? (
-          <EventDetailCard event={eventPreview} onPreparePass={() => navigate(user.emailVerified ? '/pass' : '/verify')} />
+          <EventDetailCard event={eventPreview} onPreparePass={() => navigate(profile ? '/pass' : '/profile/edit')} />
+        ) : route === '/profile/edit' || (!profile && ['/profile','/verify','/pass','/onboarding/profile'].includes(route)) ? (
+          <ProfileEditorView key={user.uid} profile={profile} onSaved={next => {
+            setProfile(next);
+            navigate(eventPreview ? '/events/' + eventPreview.eventCode : '/profile');
+          }}/>
         ) : route.startsWith('/profile') ? (
           <RichProfileView
             profile={profile}
             emailVerified={user.emailVerified}
             onNavigate={navigate}
-            onRefresh={() => void refreshAuthedData()}
+            onRefresh={refreshAuthedData}
           />
         ) : route === '/pass' ? (
           !user.emailVerified ? (
@@ -391,6 +465,7 @@ export function App() {
               profile={profile}
               publicEvents={publicEvents}
               grants={grants}
+              invitation={eventPreview}
               onProfileUpdated={(next) => setProfile(next)}
               onRefreshData={refreshAuthedData}
             />
@@ -430,7 +505,7 @@ export function App() {
               </div>
             </div>
           </div>
-        ) : route === '/organise' ? (
+        ) : route === '/organise' || route === '/organise/sheets' ? (
           <OrganiseWorkspaceView
             memberships={memberships}
             clubs={clubs}
@@ -442,11 +517,11 @@ export function App() {
         ) : (
           /* S04 / 01.1 Home */
           <div className="narrow-col stack-24">
-            <div className="row-between">
+            <div className="row-between user-greeting">
               <div>
                 <h1>{profile ? `Hi, ${profile.identity?.preferredName || profile.displayName}` : 'Finish your pass'}</h1>
                 <p className="support-text" style={{ marginBottom: 0 }}>
-                  Signed in as {user.email}
+                  {user.email?.replace(/^(.).+(@.+)$/, "$1•••$2")}
                 </p>
               </div>
               <button type="button" className="btn btn-quiet btn-sm" onClick={requestSignOutOrSwitch}>
@@ -501,37 +576,34 @@ export function App() {
                     action={<button type="button" className="btn btn-primary" onClick={() => navigate('/profile')}>Create my pass</button>}
                   />
                 ) : (
-                  <button type="button" className="btn btn-primary btn-full" style={{ minHeight: 56 }} onClick={() => navigate('/pass')}>
+                  <button type="button" className="campus-pass" onClick={() => navigate('/pass')}>
+                    <span className="campus-pass-name">{profile.displayName}</span>
+                    <span className="pass-rule" aria-hidden="true" />
                     <Icon name="qr" size={20} /> Show my pass
                   </button>
                 )}
 
-                <div className="surface-block stack-8">
+                <div className="home-events stack-8">
                   <div className="row-between">
-                    <h2>Upcoming and live events</h2>
+                    <h2>Campus events</h2>
                     <button type="button" className="btn btn-quiet btn-sm" onClick={() => navigate('/discover')}>Discover all</button>
                   </div>
                   {publicEvents.length === 0 ? (
                     <p className="support-text" style={{ marginBottom: 0 }}>No published events available right now.</p>
                   ) : (
                     <div className="list-plain">
-                      {publicEvents.slice(0, 4).map((ev) => (
-                        <div key={ev.eventId} className="list-row">
-                          <div>
-                            <strong>{ev.title}</strong>
-                            <div className="support-text">{ev.clubName} · {ev.venue}</div>
-                          </div>
-                          <button
-                            type="button"
-                            className="btn btn-secondary btn-sm"
-                            onClick={() => {
-                              void loadEventPreview(ev.eventCode);
-                              navigate(`/events/${ev.eventCode}`);
-                            }}
-                          >
-                            Open
-                          </button>
-                        </div>
+                      {publicEvents.filter(e=>e.lifecycle!=='cancelled' && e.endAtMs>Date.now()).sort((a,b)=>a.startAtMs-b.startAtMs).slice(0,4).map((ev) => (
+                        <button key={ev.eventId} type="button" className="event-line" onClick={()=>{
+                          void loadEventPreview(ev.eventCode);
+                          navigate('/events/'+ev.eventCode);
+                        }}>
+                          <time dateTime={new Date(ev.startAtMs).toISOString()}>
+                            <span>{new Date(ev.startAtMs).toLocaleString('en',{month:'short',timeZone:ev.timezone})}</span>
+                            {new Date(ev.startAtMs).toLocaleString('en',{day:'2-digit',timeZone:ev.timezone})}
+                          </time>
+                          <span><strong>{ev.title}</strong><small>{ev.clubName} · {ev.venue}</small></span>
+                          <span aria-hidden="true">›</span>
+                        </button>
                       ))}
                     </div>
                   )}
@@ -563,6 +635,7 @@ export function App() {
         )}
       </main>
 
+      {user?.emailVerified && route === '/pass' && !activeApproval && inboxItems.map(item => <button className="btn btn-primary review-prompt" key={item.requestId} onClick={()=>setActiveApproval(item)}>Review {item.eventTitle}</button>)}
       <LiveApprovalModal
         request={activeApproval}
         profile={profile}
@@ -581,10 +654,7 @@ export function App() {
           navigate('/organise');
         }}
         onKeepSecuredSwitch={() => {
-          setSwitchGuardOpen(false);
-          sessionGenRef.current += 1;
-          clearAccountState();
-          void signOut(auth).then(() => navigate('/login'));
+          endSession();
         }}
         onClose={() => setSwitchGuardOpen(false)}
       />

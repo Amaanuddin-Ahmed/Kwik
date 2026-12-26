@@ -19,7 +19,7 @@ import {
   MAX_BIO_GRAPHEMES,
   validateProfessionalLink,
 } from '@kwik/domain';
-import { apiCommand, apiGet } from '../lib/client.js';
+import { apiCommand, apiGet, auth } from '../lib/client.js';
 import { Icon } from '../components/Icons.js';
 import { StatusBanner } from '../components/UiPrimitives.js';
 
@@ -37,7 +37,7 @@ export function RichProfileView({
   profile: ProfileRecord | null;
   emailVerified: boolean;
   onNavigate: (path: string) => void;
-  onRefresh: () => void;
+  onRefresh: () => Promise<void>;
 }) {
   const [revealRoll, setRevealRoll] = useState(false);
   const [tab, setTab] = useState<'overview' | 'academic' | 'links' | 'about' | 'colleges'>('overview');
@@ -62,6 +62,31 @@ export function RichProfileView({
   const [exceptionType, setExceptionType] = useState(defaultAff?.exceptionType ?? 'none');
   const [isVisitor, setIsVisitor] = useState(Boolean(defaultAff?.isVisitor));
 
+  const [savingCollege,setSavingCollege]=useState(false);
+  async function updateCollege(action:()=>Promise<void>){
+    if(savingCollege)return;
+    setSavingCollege(true);
+    try{await action();}
+    catch{setMsgTone('blocked');setMsg('Connection interrupted. Reload your college records before retrying.');}
+    finally{setSavingCollege(false);}
+  }
+  const [conflict,setConflict]=useState(false);
+  function loadCollege(aff?:AffiliationRecord|null) {
+    setRollInput(aff?.rollNumber??'');
+    setDegree(aff?.degree==='M.Tech'?'M.Tech':'B.Tech');
+    setProgramme(aff?.programme??'');
+    setDepartment(aff?.department??aff?.branch??'');
+    setBatch(aff?.batch??'');setSection(aff?.section??'');setLabGroup(aff?.labGroup??'');
+    setYear(aff?.year??'');setSemester(aff?.semester??'');setExceptionType(aff?.exceptionType??'none');
+  }
+  React.useLayoutEffect(()=>{
+    if(!defaultAff)return;
+    setIsVisitor(Boolean(defaultAff.isVisitor));
+    setInstKey(defaultAff.isVisitor?'mgit':defaultAff.institutionKey);
+    setInstName(defaultAff.isVisitor?'Mahatma Gandhi Institute of Technology':defaultAff.institutionName);
+    loadCollege(defaultAff);
+  },[defaultAff?.id,defaultAff?.updatedAtMs]);
+  const recordForCollege=affiliations.find(a=>a.institutionKey===(isVisitor?'visitor':instKey));
   // Professional links state (08.5)
   const [github, setGithub] = useState(profile?.professional?.github ?? '');
   const [linkedin, setLinkedin] = useState(profile?.professional?.linkedin ?? '');
@@ -101,7 +126,8 @@ export function RichProfileView({
     e.preventDefault();
     setMsg(null);
     const res = await apiCommand<{ affiliation: AffiliationRecord }>('manageAffiliation', {
-      id: defaultAff?.id,
+      id: recordForCollege?.id,
+      profileRevision:profile?.profileRevision,
       institutionKey: isVisitor ? 'visitor' : instKey,
       institutionName: isVisitor ? 'External visitor' : instName,
       campus: instKey === 'mgit' ? 'Gandipet, Hyderabad' : '',
@@ -120,6 +146,7 @@ export function RichProfileView({
       makeDefault: true,
     });
     if (!res.ok) {
+      setConflict(res.code==='REVISION_CONFLICT');
       setMsgTone('blocked');
       setMsg(res.message);
       return;
@@ -141,7 +168,7 @@ export function RichProfileView({
       setMsgTone('success');
       setMsg(res.message);
     }
-    onRefresh();
+    await onRefresh();
   }
 
   async function saveLinks(e: React.FormEvent) {
@@ -150,6 +177,7 @@ export function RichProfileView({
       section: 'professional',
       data: { github, linkedin, portfolio, leetcode },
     }, { expectedRevision: profile?.profileRevision });
+    setConflict(res.code==='REVISION_CONFLICT');
     setMsgTone(res.ok ? 'success' : 'blocked');
     setMsg(res.message);
     if (res.ok) onRefresh();
@@ -166,6 +194,7 @@ export function RichProfileView({
         currentProject,
       },
     }, { expectedRevision: profile?.profileRevision });
+    setConflict(res.code==='REVISION_CONFLICT');
     setMsgTone(res.ok ? 'success' : 'blocked');
     setMsg(res.message);
     if (res.ok) onRefresh();
@@ -195,7 +224,7 @@ export function RichProfileView({
 
       <div className="mode-switch" role="tablist" aria-label="Profile sections" style={{ flexWrap: 'wrap' }}>
         {(['overview', 'academic', 'links', 'about', 'colleges'] as const).map((t) => (
-          <button key={t} type="button" role="tab" aria-selected={tab === t} className="mode-tab" onClick={() => setTab(t)}>
+          <button key={t} type="button" role="tab" aria-selected={tab === t} className="mode-tab" disabled={savingCollege} onClick={() => setTab(t)}>
             {t === 'overview' ? 'Overview' : t === 'academic' ? 'Academic' : t === 'links' ? 'Links' : t === 'about' ? 'About' : 'Colleges'}
           </button>
         ))}
@@ -203,8 +232,18 @@ export function RichProfileView({
 
       {msg && <StatusBanner tone={msgTone} icon={msgTone === 'success' ? 'tick' : msgTone === 'blocked' ? 'stop' : 'clock'} heading={msg} />}
 
+      {conflict && <aside role="alert" className="surface-block stack-8">
+        <strong>Your profile changed on another device</strong>
+        <p>These edits are still in the form. Copy anything you want to keep before loading the saved version.</p>
+        <button className="btn btn-secondary" onClick={()=>window.location.reload()}>Discard edits and reload</button>
+        <button className="btn btn-quiet" onClick={()=>setConflict(false)}>Keep reviewing</button>
+      </aside>}
       {tab === 'overview' && (
         <div className="surface-block list-plain">
+          <div className="list-row">
+            <strong>Name and contact details</strong>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={()=>onNavigate('/profile/edit')}>Edit profile</button>
+          </div>
           <div className="list-row">
             <div>
               <strong>Roll number (masked by default)</strong>
@@ -250,10 +289,11 @@ export function RichProfileView({
       )}
 
       {tab === 'academic' && (
-        <form onSubmit={(e) => void saveAcademic(e, false)} className="surface-block stack-12">
+        <form onSubmit={e=>{e.preventDefault();void updateCollege(()=>saveAcademic(e,false));}} className="surface-block stack-12" aria-busy={savingCollege}>
+          <fieldset disabled={savingCollege} className="stack-12" style={{margin:0,border:0,padding:0,minWidth:0}}>
           <h2>College, programme, class & roll</h2>
           <label className="checkbox-row">
-            <input type="checkbox" checked={isVisitor} onChange={(e) => setIsVisitor(e.target.checked)} />
+            <input type="checkbox" checked={isVisitor} onChange={e=>{setIsVisitor(e.target.checked);loadCollege(affiliations.find(a=>a.institutionKey===(e.target.checked?'visitor':instKey)));}} />
             <span>I am an external visitor (no college roll number needed)</span>
           </label>
           {!isVisitor && (
@@ -266,6 +306,7 @@ export function RichProfileView({
                   value={instKey}
                   onChange={(e) => {
                     const k = e.target.value;
+                    loadCollege(affiliations.find(a=>a.institutionKey===k));
                     setInstKey(k);
                     setInstName(
                       k === 'mgit'
@@ -304,6 +345,7 @@ export function RichProfileView({
                 <div className="field-group" style={{ flex: 1 }}>
                   <label className="field-label" htmlFor="ac-dept">Department</label>
                   <select id="ac-dept" className="text-input" value={department} onChange={(e) => setDepartment(e.target.value)}>
+                    <option value="">Choose…</option>
                     {MGIT_DEPARTMENTS.filter((d) => d !== 'Campus').map((d) => <option key={d} value={d}>{d}</option>)}
                   </select>
                 </div>
@@ -311,6 +353,7 @@ export function RichProfileView({
               <div className="field-group">
                 <label className="field-label" htmlFor="ac-prog">Programme / specialisation (MGIT catalogue)</label>
                 <select id="ac-prog" className="text-input" value={programme} onChange={(e) => setProgramme(e.target.value)}>
+                  <option value="">Choose…</option>
                   {MGIT_PROGRAMMES[degree].map((p) => <option key={p} value={p}>{p}</option>)}
                 </select>
               </div>
@@ -318,18 +361,21 @@ export function RichProfileView({
                 <div className="field-group" style={{ flex: 1 }}>
                   <label className="field-label" htmlFor="ac-year">Year</label>
                   <select id="ac-year" className="text-input" value={year} onChange={(e) => setYear(e.target.value)}>
+                    <option value="">Choose…</option>
                     {YEAR_OPTIONS.map((y) => <option key={y} value={y}>{y}</option>)}
                   </select>
                 </div>
                 <div className="field-group" style={{ flex: 1 }}>
                   <label className="field-label" htmlFor="ac-sem">Semester</label>
                   <select id="ac-sem" className="text-input" value={semester} onChange={(e) => setSemester(e.target.value)}>
+                    <option value="">Choose…</option>
                     {MGIT_SEMESTERS.map((s) => <option key={s} value={s}>{s}</option>)}
                   </select>
                 </div>
                 <div className="field-group" style={{ flex: 1 }}>
                   <label className="field-label" htmlFor="ac-sec">Section</label>
                   <select id="ac-sec" className="text-input" value={section} onChange={(e) => setSection(e.target.value)}>
+                    <option value="">Choose…</option>
                     {MGIT_SECTIONS_DEFAULT.map((s) => <option key={s} value={s}>{s}</option>)}
                   </select>
                 </div>
@@ -369,12 +415,22 @@ export function RichProfileView({
           )}
           <div className="row-wrap">
             <button type="submit" className="btn btn-primary">Save academic details</button>
+            {recordForCollege && !isVisitor && recordForCollege.rollNumber===rollInput && semester && semester!==recordForCollege.semester &&
+              <button type="button" className="btn btn-secondary" onClick={()=>void updateCollege(async()=>{
+                if(!window.confirm('Move from '+(recordForCollege.semester||'the previous term')+' to '+semester+'? Your old class details will stay in term history.'))return;
+                const r=await apiCommand('advanceTerm',{affiliationId:recordForCollege.id,profileRevision:profile?.profileRevision,
+                  degree,programme,department,year,semester,section,batch,labGroup,exceptionType});
+                setConflict(r.code==='REVISION_CONFLICT');setMsgTone(r.ok?'success':'blocked');setMsg(r.message);
+                if(r.ok)await onRefresh();
+              })}>Start new term · keep history</button>}
             {!isVisitor && (
-              <button type="button" className="btn btn-secondary" disabled={!rollInput.trim() || Boolean(rollCheck && !rollCheck.ok)} onClick={(e) => void saveAcademic(e as unknown as React.FormEvent, true)}>
+              <button type="button" className="btn btn-secondary" disabled={!rollInput.trim() || Boolean(rollCheck && !rollCheck.ok)} onClick={(e) => void updateCollege(()=>saveAcademic(e as unknown as React.FormEvent, true))}>
                 Submit for verification
               </button>
             )}
           </div>
+          </fieldset>
+          {savingCollege && <p role="status">Updating academic details…</p>}
         </form>
       )}
 
@@ -460,13 +516,15 @@ export function RichProfileView({
                   </div>
                   <button
                     type="button"
+                    disabled={isDefault||savingCollege}
                     className={`btn btn-sm ${isDefault ? 'btn-primary' : 'btn-secondary'}`}
-                    onClick={async () => {
-                      await apiCommand('manageAffiliation', { ...aff, makeDefault: true });
+                    onClick={()=>void updateCollege(async () => {
+                      const response=await apiCommand('manageAffiliation', {mode:'select',id:aff.id,profileRevision:profile?.profileRevision});
+                      if(!response.ok){setConflict(response.code==='REVISION_CONFLICT');setMsgTone('blocked');setMsg(response.message);return;}
                       setMsgTone('success');
                       setMsg(`Default set to ${aff.institutionName}. Past receipts unchanged.`);
-                      onRefresh();
-                    }}
+                      await onRefresh();
+                    })}
                   >
                     {isDefault ? 'Selected' : 'Use for events'}
                   </button>
@@ -638,6 +696,12 @@ export function EventDetailCard({
   event: PublicEventPreview;
   onPreparePass: () => void;
 }) {
+  const [reference, setReference] = useState('');
+  const [session, setSession] = useState('');
+  const [saving, setSaving] = useState(false);
+  const active = event.sessionsPreview.filter(s => s.status !== 'cancelled' && s.status !== 'closed');
+  const choice = active.find(s=>s.sessionId===session) ?? active[0];
+  const [alerts,setAlerts] = useState(false);
   const [waitMsg, setWaitMsg] = useState<string | null>(null);
   return (
     <div className="narrow-col stack-16">
@@ -660,23 +724,45 @@ export function EventDetailCard({
           Destination: {event.destinationType === 'google_sheets' ? 'Club spreadsheet (Local Test Sink in dev)' : event.destinationType}<br />
           Retention: {event.retentionDays} days
         </div>
-        {event.lifecycle === 'cancelled' ? (
+        <p className="support-text">{new Date(event.startAtMs).toLocaleString(undefined,{timeZone:event.timezone})} · {event.timezone} · Host status {event.verificationStatus}</p>
+        {event.lifecycle==='closed'||!choice ? (
+          <StatusBanner tone="blocked" icon="stop" heading={event.lifecycle==='cancelled'||event.sessionsPreview.every(s=>s.status==='cancelled')?'Event cancelled':'Entry closed'} body="Check History for earlier attendance or contact the event desk."/>
+        ) : event.lifecycle === 'cancelled' ? (
           <StatusBanner tone="blocked" icon="stop" heading="This event was cancelled" body={event.cancellationNote ?? 'Passes cannot be issued for cancelled events.'} />
         ) : (
-          <div className="row-wrap">
-            <button type="button" className="btn btn-primary" onClick={onPreparePass}>Prepare my pass</button>
-            {event.waitlistEnabled && event.sessionsPreview[0] && (
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={async () => {
-                  const r = await apiCommand('manageWaitlist', { action: 'join', eventId: event.eventId, sessionId: event.sessionsPreview[0]!.sessionId });
+          <div className="stack-12">
+            <button type="button" className="btn btn-primary" onClick={onPreparePass}>{auth.currentUser ? 'Prepare my pass' : 'Sign in to prepare'}</button>
+            {auth.currentUser?.emailVerified && choice && <>
+              <form className="stack-8" onSubmit={async e=>{
+                e.preventDefault();
+                if (!reference.trim() || saving) return;
+                setSaving(true);
+                try {
+                  const r = await apiCommand('claimRegistration',{ eventId:event.eventId, registrationRef:reference.trim() });
                   setWaitMsg(r.message);
-                }}
-              >
-                Join waitlist
-              </button>
-            )}
+                  if (r.ok) setReference('');
+                } catch {setWaitMsg('Could not reach the register. Try again when connected.');}
+                finally {setSaving(false);}
+              }}>
+                <label htmlFor="registration-ref">Already registered? Link your reference</label>
+                <input className="text-input" id="registration-ref" value={reference} required autoComplete="off" maxLength={128} onChange={e=>setReference(e.target.value)} />
+                <button type="submit" className="btn btn-secondary" disabled={saving || !reference.trim()}>Link registration</button>
+              </form>
+              {event.waitlistEnabled && <>
+                <label htmlFor="waiting-session">Waitlist session</label>
+                <select className="text-input" id="waiting-session" value={choice.sessionId} onChange={e=>setSession(e.target.value)}>
+                  {active.map(s=><option key={s.sessionId} value={s.sessionId}>{s.name}</option>)}
+                </select>
+                <label><input type="checkbox" checked={alerts} onChange={e=>setAlerts(e.target.checked)}/> Allow seat alerts. Check Discover for offers.</label>
+                {(['join','withdraw'] as const).map(action=><button key={action} type="button" className="btn btn-secondary" disabled={saving} onClick={async ()=>{
+                  if(action==='withdraw'&&!window.confirm('Leave this session’s waitlist?'))return;
+                  setSaving(true);
+                  try {setWaitMsg((await apiCommand('manageWaitlist',{action,eventId:event.eventId,sessionId:choice.sessionId,seatAlertsOptIn:alerts})).message);}
+                  catch {setWaitMsg('Could not reach the waitlist. Retry when connected.');}
+                  finally {setSaving(false);}
+                }}>{action==='join'?'Join waitlist':'Leave waitlist'}</button>)}
+              </>}
+            </>}
           </div>
         )}
         {waitMsg && <StatusBanner tone="waiting" icon="clock" heading={waitMsg} />}

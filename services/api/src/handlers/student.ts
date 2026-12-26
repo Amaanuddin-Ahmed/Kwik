@@ -132,7 +132,11 @@ export async function handleSaveProfile(
     const nextRev = (prev?.profileRevision ?? 0) + 1;
 
     // A02: Switching defaultAffiliationId or editing profile does NOT rewrite historical snapshots!
+    if (typeof payload['profileRevision'] === 'number' && payload['profileRevision'] !== (prev?.profileRevision ?? 0)) {
+      throw new ApiError(409, OUTCOME_CODES.CONFLICT, 'Your profile changed on another device. Reload it before saving.');
+    }
     const nextProfile: ProfileRecord = {
+      ...prev,
       uid: principal.uid,
       displayName: displayName.trim(),
       contactEmail: contactEmail.trim(),
@@ -231,25 +235,30 @@ export async function handleManageAffiliation(
   const mode = String(payload['mode'] ?? 'upsert');
   const affCol = ctx.db.collection('profiles').doc(principal.uid).collection('affiliations');
 
-  if (mode === 'delete') {
-    const affId = String(payload['id'] ?? '').trim();
-    if (!affId) throw new ApiError(400, OUTCOME_CODES.INVALID_REQUEST, 'Affiliation ID is required.');
-    await affCol.doc(affId).delete();
-    const profRef = ctx.db.collection('profiles').doc(principal.uid);
-    const profSnap = await profRef.get();
-    if (profSnap.exists && profSnap.data()?.['defaultAffiliationId'] === affId) {
-      await profRef.update({ defaultAffiliationId: null, updatedAtMs: nowMs });
-    }
-    return makeResponse({
-      ok: true,
-      code: OUTCOME_CODES.OK,
-      operationId: opId,
-      serverTimeMs: nowMs,
-      message: 'Affiliation removed. Your account and past receipts remain intact.',
+  const profRef = ctx.db.collection('profiles').doc(principal.uid);
+  const checkRevision=(revision:number)=>{
+    if (payload['profileRevision']!=null && revision!==payload['profileRevision'])
+      throw new ApiError(409,OUTCOME_CODES.REVISION_CONFLICT,'Your profile changed elsewhere. Reload it before saving.');
+  };
+  if (mode==='delete' || mode==='select') {
+    const id=String(payload['id']??'').trim();
+    if (!id || id.includes('/')) throw new ApiError(400, OUTCOME_CODES.INVALID_REQUEST, 'Choose a college record.');
+    const remove=mode==='delete';
+    await ctx.db.runTransaction(async tx=>{
+      const [aff,profile]=await Promise.all([tx.get(affCol.doc(id)),tx.get(profRef)]);
+      if(!aff.exists||!profile.exists)throw new ApiError(404,OUTCOME_CODES.NOT_FOUND,'College record unavailable.');
+      const revision=Number(profile.get('profileRevision')??0);
+      checkRevision(revision);
+      if(remove)tx.delete(aff.ref);
+      tx.update(profRef,{profileRevision:revision+1,updatedAtMs:nowMs,
+        defaultAffiliationId:remove?(profile.get('defaultAffiliationId')===id?null:profile.get('defaultAffiliationId')??null):id});
     });
+    return makeResponse({ok:true,code:OUTCOME_CODES.OK,operationId:opId,serverTimeMs:nowMs,
+      message:remove?'Affiliation removed. Earlier receipts remain intact.':'Default college changed. Review prepared passes before use.'});
   }
 
   const isVisitor = Boolean(payload['isVisitor']);
+  if(isVisitor)payload={isVisitor:true,makeDefault:payload['makeDefault'],id:payload['id'],profileRevision:payload['profileRevision']};
   const institutionKey = isVisitor ? 'visitor' : String(payload['institutionKey'] ?? '').trim().toLowerCase();
   const institutionName = isVisitor ? 'External visitor' : String(payload['institutionName'] ?? '').trim();
   const campus = String(payload['campus'] ?? '').trim();
@@ -282,7 +291,12 @@ export async function handleManageAffiliation(
   const exceptionType = (typeof payload['exceptionType'] === 'string' ? payload['exceptionType'] : 'none') as AcademicExceptionType;
   const termLabel = typeof payload['termLabel'] === 'string' ? payload['termLabel'].trim() : undefined;
 
-  const existingAffSnap = await affCol.doc(id).get();
+  const record=await ctx.db.runTransaction(async tx=>{
+  const [existingAffSnap,profile]=await Promise.all([tx.get(affCol.doc(id)),tx.get(profRef)]);
+  const revision=Number(profile.get('profileRevision')??0);
+  checkRevision(revision);
+  if(existingAffSnap.exists && existingAffSnap.get('institutionKey')!==institutionKey)
+    throw new ApiError(409,OUTCOME_CODES.CONFLICT,'Add a separate affiliation for a different college.');
   const prevAff = existingAffSnap.exists ? (existingAffSnap.data() as AffiliationRecord) : null;
 
   const record: AffiliationRecord = {
@@ -319,19 +333,14 @@ export async function handleManageAffiliation(
   };
   record.classLabel = buildAcademicSummary(record).classLabel;
 
-  await affCol.doc(id).set(record);
-
-  if (payload['makeDefault'] === true) {
-    const profRef = ctx.db.collection('profiles').doc(principal.uid);
-    const snap = await profRef.get();
-    if (snap.exists) {
-      await profRef.update({
-        defaultAffiliationId: id,
-        profileRevision: Number(snap.data()?.['profileRevision'] ?? 1) + 1,
-        updatedAtMs: nowMs,
-      });
-    }
-  }
+  tx.set(affCol.doc(id),{...record,
+    verifiedRollClaimDigest:existingAffSnap.get('verifiedRollClaimDigest')??null,
+    pendingClaimId:null});
+  if(profile.exists)tx.update(profRef,{
+    ...(payload['makeDefault']===true?{defaultAffiliationId:id}:{}),profileRevision:revision+1,updatedAtMs:nowMs
+  });
+  return record;
+  });
 
   return makeResponse({
     ok: true,
@@ -477,6 +486,13 @@ export async function handleIssuePresentation(
     if (g.status !== 'active' || g.expiresAtMs <= nowMs) {
       throw new ApiError(409, OUTCOME_CODES.EXPIRED, 'This preparation is no longer active. Prepare the event again.');
     }
+    const [event, session] = await Promise.all([
+      ctx.db.collection('events').doc(g.eventId).get(), ctx.db.collection('sessions').doc(g.sessionId).get()
+    ]);
+    if (!event.exists || !session.exists || event.data()?.['lifecycle'] !== 'live' ||
+        ['closed','cancelled'].includes(session.get('status')) || session.data()?.['eventId'] !== g.eventId) {
+      throw new ApiError(409, OUTCOME_CODES.SESSION_CANCELLED, 'This session is no longer available.');
+    }
     eventId = g.eventId;
     sessionId = g.sessionId;
     expiresAtMs = Math.min(g.expiresAtMs, nowMs + GENERAL_PRESENTATION_TTL_MS);
@@ -564,8 +580,16 @@ export async function handlePrepareSession(
   const ev = evSnap.data() as EventRecord;
   const ses = sesSnap.data() as SessionRecord;
 
+  if (ses.eventId !== eventId) throw new ApiError(400, OUTCOME_CODES.INVALID_REQUEST, 'Choose a session for this event.');
   if (ev.lifecycle === 'cancelled' || ses.status === 'cancelled') {
     throw new ApiError(409, OUTCOME_CODES.SESSION_CANCELLED, 'This session is cancelled and cannot be prepared.');
+  }
+  if (ev.lifecycle!=='live' || ses.status==='closed' || nowMs>=ses.entryCloseAtMs)
+    throw new ApiError(409, OUTCOME_CODES.OUTSIDE_ENTRY_WINDOW,'This session is no longer available.');
+  if (ses.requireRegistration) {
+    const linked=await ctx.db.collection('registrations').where('eventId','==',eventId).where('claimedByUid','==',principal.uid).get();
+    if(!linked.docs.some(d=>d.get('status')==='claimed' && (!d.get('sessionId') || d.get('sessionId')===sessionId)))
+      throw new ApiError(409, OUTCOME_CODES.REGISTRATION_REQUIRED,'Link your registration or visit the staffed desk first.');
   }
   if (prepareOffline && (!ev.policy.offlineAllowed || !ses.offlineAllowed)) {
     throw new ApiError(409, OUTCOME_CODES.INVALID_POLICY, 'Offline passes are disabled for this session.');
@@ -915,6 +939,12 @@ export async function handleClaimRegistration(
       expectedEmailHash: string | null;
     };
 
+    const ev = (await tx.get(ctx.db.collection('events').doc(eventId))).data() as EventRecord | undefined;
+    const session = reg.sessionId ? (await tx.get(ctx.db.collection('sessions').doc(reg.sessionId))).data() as SessionRecord | undefined : null;
+    if (!ev || ev.lifecycle !== 'live' || nowMs >= ev.endAtMs ||
+        (reg.sessionId && (!session || session.eventId !== eventId || ['closed','cancelled'].includes(session.status)))) {
+      throw new ApiError(409, OUTCOME_CODES.SESSION_CANCELLED, 'Registration is closed.');
+    }
     if (reg.status === 'duplicate_conflict') {
       return makeResponse({
         ok: false,
@@ -943,11 +973,14 @@ export async function handleClaimRegistration(
       });
     }
     // Check email hash match if roster specified an expected email
+    if (!reg.expectedEmailHash || !['eligible','claimed'].includes(reg.status)) {
+      throw new ApiError(409, OUTCOME_CODES.CONFLICT, 'The help desk must verify this registration.');
+    }
     if (reg.expectedEmailHash) {
       const loginHash = principal.email ? sha256Hex(principal.email.trim().toLowerCase()) : '';
       const profSnap = await tx.get(ctx.db.collection('profiles').doc(principal.uid));
       const contactEmail = String(profSnap.data()?.['contactEmail'] ?? '').trim().toLowerCase();
-      const contactHash = contactEmail ? sha256Hex(contactEmail) : '';
+      const contactHash = profSnap.data()?.['contactEmailVerified'] === true && contactEmail ? sha256Hex(contactEmail) : '';
       if (loginHash !== reg.expectedEmailHash && contactHash !== reg.expectedEmailHash) {
         return makeResponse({
           ok: false,

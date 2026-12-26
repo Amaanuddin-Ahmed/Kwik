@@ -73,12 +73,10 @@ export function searchDirectoryClubs(
       const aliasNorms = e.aliases.map(normalizeToken);
       const exactMatch = nameNorm === q || aliasNorms.includes(q);
       const prefixMatch = nameNorm.startsWith(q) || aliasNorms.some((a) => a.startsWith(q));
-      const substringMatch =
-        nameNorm.includes(q) ||
-        aliasNorms.some((a) => a.includes(q)) ||
-        scopeNorm.includes(q) ||
-        e.key.toLowerCase() === q;
-      if (!substringMatch) continue;
+      // Match word starts across names, aliases and departments. A suffix in "guidance" does not mean "dance".
+      const matchesWord = [nameNorm, ...aliasNorms, scopeNorm].some(t =>
+        (' ' + t.replace(/-/g, ' ')).includes(' ' + q.replace(/-/g, ' ')));
+      if (!matchesWord && e.key.toLowerCase() !== q) continue;
       score = exactMatch ? 100 : prefixMatch ? 50 : 20;
       if (isJoinable) score += 2;
     }

@@ -9,6 +9,7 @@ const iosBundle = process.env['KWIK_IOS_BUNDLE_ID'] ?? androidPkg;
 const config: ExpoConfig = {
   name: appName,
   slug: 'kwik',
+  icon: './assets/icon.png',
   version: '0.1.0',
   scheme,
   orientation: 'portrait',
@@ -31,7 +32,8 @@ const config: ExpoConfig = {
     allowBackup: false, // Exclude encrypted offline SQLCipher databases & journals from OS backups!
     permissions: ['android.permission.CAMERA', 'android.permission.INTERNET'],
     adaptiveIcon: {
-      backgroundColor: '#F7F7F2',
+      backgroundColor: '#095440',
+      foregroundImage: './assets/icon.png',
     },
   },
   plugins: [

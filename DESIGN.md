@@ -3,7 +3,7 @@
 Physical metaphor: a calm, well-printed campus ID card and a practical entrance desk — warm rag paper, deep bottle-green ink, crisp ticket-notched pass edge, and matte dark scanner chrome.
 
 ## Brand mark
-- Lowercase `k` vector mark (`KWIK_LOGO_SVG_PATH` in `packages/design/src/tokens.ts`) with a circular ticket notch cut from the lower arm.
+- A lowercase k sits on a dark emerald ticket. Its upper arm folds into a mint check. The master SVG is in apps/web/public/kwik.svg and the mobile icon is in apps/mobile/assets/icon.png.
 - Always kept strictly **outside** any QR quiet zone.
 - Lowercase wordmark `kwik` everywhere.
 

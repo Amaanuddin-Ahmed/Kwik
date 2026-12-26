@@ -35,6 +35,26 @@ import {
   type AuthPrincipal,
 } from '../helpers.js';
 
+function checkAffiliation(event: EventRecord, affiliation?: AffiliationRecord | null) {
+  const p = event.policy;
+  if (!p.requireVerifiedAffiliation || (p.allowVisitors && affiliation?.isVisitor)) return;
+  if (!affiliation?.verified || (p.requiredInstitutionKey && affiliation.institutionKey?.toLowerCase() !== p.requiredInstitutionKey.toLowerCase())) {
+    throw new ApiError(403, OUTCOME_CODES.ACADEMIC_CLAIM_REQUIRED, 'A verified college claim is required. Visit the help desk.');
+  }
+}
+
+// Avoid a storm of retries on the shared seat counter. Firestore still arbitrates
+// concurrent writers from other API instances and all participant approvals.
+const sessionWrites = new Map<string,Promise<void>>();
+async function sequenceSession<T>(id:string, write:()=>Promise<T>): Promise<T> {
+  const previous = sessionWrites.get(id) ?? Promise.resolve();
+  const result = previous.then(write);
+  const done = result.then(()=>{},()=>{});
+  sessionWrites.set(id,done);
+  try {return await result;}
+  finally {if(sessionWrites.get(id)===done) sessionWrites.delete(id);}
+}
+
 interface SubmitScanInput {
   qrPayload: string;
   assignmentId: string;
@@ -145,18 +165,6 @@ export async function handleSubmitScan(
     throw new ApiError(403, OUTCOME_CODES.WRONG_GATE, 'Your assignment is bound to a different gate.');
   }
 
-  // Practice pass stays strictly isolated from real attendance counts!
-  if (parsed.mode === 'practice') {
-    return makeResponse({
-      ok: true,
-      code: OUTCOME_CODES.CHECKED_IN,
-      operationId: opId,
-      serverTimeMs: nowMs,
-      message: 'Practice pass scanned (rehearsal only — not counted in attendance).',
-      data: { rehearsal: true, receiptSuffix: 'TEST99', sessionName: 'Practice lane' },
-    });
-  }
-
   const tokenHash = sha256Hex(parsed.handle);
   const isOfflineHandle = parsed.mode === 'offline';
 
@@ -169,9 +177,10 @@ export async function handleSubmitScan(
   const preLocalRef = generateLocalRowRef();
   const prePhrase = deriveMatchingPhrase(sha256Hex(`${opId}:phrase`));
 
-  const txResult = await ctx.db.runTransaction(async (tx) => {
+  const txResult = await sequenceSession(requestedSessionId,()=>ctx.db.runTransaction(async (tx) => {
+    const nowMs=ctx.clock.nowMs();
     // --- READ PHASE (all reads before any writes!) ---
-    const [aSnap, latestAsgSnap, evSnap, sesSnap, intSnap, dupCheckSnap] = await Promise.all([
+    const [aSnap, latestAsgSnap, evSnap, sesSnap, intSnap, dupCheckSnap, controls] = await Promise.all([
       tx.get(attemptRef),
       tx.get(asgRef),
       tx.get(ctx.db.collection('events').doc(asgPre.eventId)),
@@ -182,6 +191,7 @@ export async function handleSubmitScan(
           ? ctx.db.collection('offlinePermits').doc(tokenHash)
           : ctx.db.collection('presentations').doc(tokenHash)
       ),
+      tx.get(ctx.db.collection('systemState').doc('controls')),
     ]);
 
     if (aSnap.exists) {
@@ -200,7 +210,7 @@ export async function handleSubmitScan(
     }
 
     const asg = latestAsgSnap.data() as AssignmentRecord;
-    if (!asg || asg.status !== 'active') {
+    if (!asg || asg.status !== 'active' || asg.operatorUid !== principal.uid || nowMs < asg.startsAtMs || nowMs >= asg.endsAtMs) {
       throw new ApiError(403, OUTCOME_CODES.SHIFT_REVOKED, 'Scanner access ended.');
     }
 
@@ -216,6 +226,13 @@ export async function handleSubmitScan(
       return out;
     }
 
+    if (asg.eventId !== ev.eventId || ses.eventId !== ev.eventId || asg.clubId !== ev.clubId ||
+        !asg.sessionIds.includes(ses.sessionId) || asg.gateId !== requestedGateId || !ses.gates.some(g=>g.gateId===asg.gateId)) {
+      throw new ApiError(403, OUTCOME_CODES.WRONG_SESSION, 'Check the shift, gate and session.');
+    }
+    if (controls.data()?.['scanningPaused']) {
+      throw new ApiError(503, OUTCOME_CODES.SCANNING_PAUSED, 'Scanning paused.');
+    }
     if (!dupCheckSnap.exists) {
       const out = { ok: false, code: OUTCOME_CODES.INVALID_CODE, message: 'This code cannot be used here.', data: {} };
       tx.set(attemptRef, buildAttemptDoc(opId, principal.uid, deviceId, asg, reqFp, out, nowMs, isOfflineHandle));
@@ -266,6 +283,16 @@ export async function handleSubmitScan(
       return out;
     }
 
+    const practice = dupCheckSnap.data()?.['purpose'] === 'practice';
+    if (practice || parsed.mode === 'practice' || ev.rehearsal || asg.rehearsal) {
+      if (!practice || parsed.mode !== 'practice') throw new ApiError(409, OUTCOME_CODES.INVALID_CODE, 'Practice and live passes cannot be mixed.');
+      return {ok:true,code:OUTCOME_CODES.OK,message:'Practice only. No attendance recorded.',data:{rehearsal:true}};
+    }
+    if (ev.lifecycle !== 'live' || ses.status === 'closed' ||
+        (action === 'entry' && (nowMs < ses.entryOpenAtMs || nowMs >= ses.entryCloseAtMs))) {
+      throw new ApiError(409,OUTCOME_CODES.EXPIRED,'Session is outside the entry window.');
+    }
+    if (action === 'exit' && !ses.exitTracking) throw new ApiError(409, OUTCOME_CODES.INVALID_POLICY, 'Exit tracking is disabled.');
     const subjectUid = tokenData.subjectUid;
     const attRef = ctx.db.collection('attendance').doc(`${ses.sessionId}_${subjectUid}`);
     const ptrRef = ctx.db.collection('requestPointers').doc(`${ses.sessionId}_${subjectUid}`);
@@ -305,6 +332,7 @@ export async function handleSubmitScan(
       );
     }
 
+    const reserved = ev.policy.waitlistEnabled && !existingAtt && (await tx.get(ctx.db.collection('registrations').doc(attRef.id))).get('reservedSeat')===true;
     // 5. Handle EXIT action (B12)
     if (action === 'exit') {
       if (!existingAtt) {
@@ -452,8 +480,9 @@ export async function handleSubmitScan(
       return out;
     }
 
+    checkAffiliation(ev, affSnap?.data() as AffiliationRecord | undefined);
     // 8. Enforce registration claim when required
-    if (ses.requireRegistration && (!regClaimedSnap || regClaimedSnap.empty)) {
+    if (ses.requireRegistration && !regClaimedSnap?.docs.some(doc=>doc.get('status')==='claimed' && (!doc.get('sessionId') || doc.get('sessionId')===ses.sessionId))) {
       const out = {
         ok: false,
         code: OUTCOME_CODES.REGISTRATION_REQUIRED,
@@ -477,7 +506,7 @@ export async function handleSubmitScan(
     }
 
     // 10. Check capacity BEFORE awarding seat or creating disclosure
-    if (ses.capacityMode !== 'open' && ses.remainingSeats != null && ses.remainingSeats <= 0) {
+    if (!reserved && ses.capacityMode !== 'open' && ses.remainingSeats != null && ses.remainingSeats <= 0) {
       const out = { ok: false, code: OUTCOME_CODES.SESSION_FULL, message: 'Session full, see lead.', data: {} };
       tx.set(attemptRef, buildAttemptDoc(opId, principal.uid, deviceId, asg, reqFp, out, nowMs, isOfflineHandle));
       return out;
@@ -593,7 +622,7 @@ export async function handleSubmitScan(
       // Avoid hot-document write contention on open workshops without exit tracking!
       if (ses.capacityMode !== 'open' || ses.exitTracking) {
         tx.update(ctx.db.collection('sessions').doc(ses.sessionId), {
-          remainingSeats: ses.remainingSeats != null ? ses.remainingSeats - 1 : null,
+          remainingSeats: ses.remainingSeats != null ? ses.remainingSeats - (reserved?0:1) : null,
           occupancyCount: (ses.occupancyCount ?? 0) + 1,
           confirmedCount: (ses.confirmedCount ?? 0) + 1,
         });
@@ -806,7 +835,7 @@ export async function handleSubmitScan(
       updatedAtMs: nowMs,
     } satisfies ScannerOutcomeProjection);
     return out;
-  }, { maxAttempts: 25 });
+  }, { maxAttempts: 25 }));
 
   return makeResponse({
     ok: txResult.ok,
@@ -1051,8 +1080,9 @@ export async function handleDecideRequest(
       };
     }
 
+    const reserved = ev.policy.waitlistEnabled && (await tx.get(ctx.db.collection('registrations').doc(attSnap.id))).get('reservedSeat')===true;
     // B09: Seat disappeared during review!
-    if (ses.capacityMode !== 'open' && ses.remainingSeats != null && ses.remainingSeats <= 0) {
+    if (!reserved && ses.capacityMode !== 'open' && ses.remainingSeats != null && ses.remainingSeats <= 0) {
       tx.update(reqRef, { status: 'capacity_full', decidedAtMs: nowMs });
       tx.update(ptrRef, { status: 'capacity_full' });
       tx.update(inboxRef, { status: 'capacity_full', decidedAtMs: nowMs });
@@ -1066,10 +1096,14 @@ export async function handleDecideRequest(
     }
 
     const profile = profSnap.data() as ProfileRecord;
+    if (req.profileRevision !== profile.profileRevision) {
+      throw new ApiError(409, OUTCOME_CODES.PROFILE_STALE, 'Profile changed. Request a fresh scan before sharing.');
+    }
     const effAffId = affiliationId ?? profile.defaultAffiliationId;
     const affSnap = effAffId ? await tx.get(ctx.db.collection('profiles').doc(req.subjectUid).collection('affiliations').doc(effAffId)) : null;
     const affiliation = affSnap?.exists ? (affSnap.data() as AffiliationRecord) : null;
 
+    checkAffiliation(ev, affiliation);
     // A04, A06, A07: Strict projection on server!
     const proj = resolveApprovedProjection({
       policyRequired: ev.policy.requiredFields,
@@ -1154,7 +1188,7 @@ export async function handleDecideRequest(
     });
     if (ses.capacityMode !== 'open' || ses.exitTracking) {
       tx.update(ctx.db.collection('sessions').doc(ses.sessionId), {
-        remainingSeats: ses.remainingSeats != null ? ses.remainingSeats - 1 : null,
+        remainingSeats: ses.remainingSeats != null ? ses.remainingSeats - (reserved?0:1) : null,
         occupancyCount: (ses.occupancyCount ?? 0) + 1,
         confirmedCount: (ses.confirmedCount ?? 0) + 1,
       });
@@ -1241,7 +1275,7 @@ function notifyObservers(
         operationId: obsOpId,
         eventId: req.eventId,
         sessionId: req.sessionId,
-        gateId: '',
+        // Preserve the gate stored by each observing scanner.
         matchingPhrase: req.matchingPhrase,
         sessionName: req.sessionName,
         code,
@@ -1250,7 +1284,7 @@ function notifyObservers(
         earlierAcceptedAtMs: null,
         earlierGateLabel: null,
         updatedAtMs: nowMs,
-      } satisfies ScannerOutcomeProjection,
+      } satisfies Omit<ScannerOutcomeProjection,'gateId'>,
       { merge: true }
     );
   }
@@ -1291,6 +1325,15 @@ export async function handleRecordAssistedArrival(
   const retentionUntilMs = ev.endAtMs + ev.policy.retentionDays * 86_400_000;
 
   await ctx.db.runTransaction(async (tx) => {
+    const live = (await tx.get(evSnap.ref)).data() as EventRecord;
+    const room = (await tx.get(sesSnap.ref)).data() as SessionRecord;
+    const paused = (await tx.get(ctx.db.collection('systemState').doc('controls'))).get('scanningPaused');
+    if (paused || live.lifecycle!=='live' || live.revision!==ev.revision || room.eventId!==ev.eventId || !room.allowWalkIns ||
+        room.requireRegistration || live.policy.requireVerifiedAffiliation || room.status==='cancelled' || room.status==='closed' ||
+        nowMs < room.entryOpenAtMs || nowMs >= room.entryCloseAtMs) {
+      throw new ApiError(409,OUTCOME_CODES.INVALID_POLICY,'This session cannot accept a desk walk-in.');
+    }
+    if (room.remainingSeats != null && room.remainingSeats <= 0) throw new ApiError(409,OUTCOME_CODES.SESSION_FULL,'Session full.');
     tx.set(ctx.db.collection('attendance').doc(attId), {
       attendanceId: attId,
       eventId: ev.eventId,
@@ -1358,7 +1401,9 @@ export async function handleRecordAssistedArrival(
       updatedAtMs: nowMs,
     });
     tx.update(ctx.db.collection('sessions').doc(ses.sessionId), {
-      confirmedCount: (ses.confirmedCount ?? 0) + 1,
+      confirmedCount: (room.confirmedCount ?? 0) + 1,
+      occupancyCount: (room.occupancyCount ?? 0) + 1,
+      remainingSeats: room.remainingSeats == null ? null : room.remainingSeats-1,
     });
   });
 
@@ -1427,20 +1472,27 @@ export async function handleUploadCapture(
     const claimedCapturedAtMs = Number(item['claimedCapturedAtMs'] ?? nowMs);
     const clockUncertain = Boolean(item['clockUncertain']) || Math.abs(claimedCapturedAtMs - nowMs) > 6 * 3600_000;
 
-    if (!itemOpId) {
+    if (!/^[a-zA-Z0-9_-]{4,128}$/.test(itemOpId) || !Number.isFinite(claimedCapturedAtMs)) {
       outcomes.push({ operationId: '', ok: false, code: OUTCOME_CODES.INVALID_REQUEST, message: 'Missing item operationId.' });
       continue;
     }
 
+    const captureFingerprint = fingerprintPayload(principal.uid, 'uploadCapture', { assignmentId, gateId, sessionId,
+      claimedCapturedAtMs, action:item['action'] ?? 'entry', tokenHash:sha256Hex(rawQr) });
     // Replayed operation check
     const attDocSnap = await ctx.db.collection('attempts').doc(itemOpId).get();
     if (attDocSnap.exists) {
+      if (attDocSnap.get('actorUid') !== principal.uid || attDocSnap.get('requestFingerprint') !== captureFingerprint) {
+        outcomes.push({operationId:itemOpId,ok:false,code:OUTCOME_CODES.OPERATION_CONFLICT,message:'Operation conflict.'});
+        continue;
+      }
       const prev = attDocSnap.data() as { ok: boolean; code: OutcomeCode; message: string; result?: Record<string, unknown> };
       outcomes.push({
         operationId: itemOpId,
         ok: prev.ok,
         code: prev.code,
         message: prev.message,
+        requestId: (prev.result?.['requestId'] as string | undefined) ?? null,
         receiptSuffix: (prev.result?.['receiptSuffix'] as string | undefined) ?? null,
       });
       continue;
@@ -1520,6 +1572,10 @@ export async function handleUploadCapture(
       continue;
     }
 
+    if (permit.eventId!==asg.eventId || sessionId!==permit.sessionId || !asg.sessionIds.includes(sessionId) || gateId!==asg.gateId || (item['action'] && item['action']!=='entry')) {
+      outcomes.push({operationId:itemOpId,ok:false,code:gateId!==asg.gateId?OUTCOME_CODES.WRONG_GATE:OUTCOME_CODES.WRONG_SESSION,message:'Capture is outside this gate assignment.'});
+      continue;
+    }
     if (permit.status === 'revoked') {
       outcomes.push({
         operationId: itemOpId,
@@ -1564,7 +1620,7 @@ export async function handleUploadCapture(
     // Reuse authoritative handleSubmitScan inside transaction — handles advance vs manual vs duplicate!
     // Temporarily allow scheduled closed-shift historical settlement if not revoked.
     try {
-      const sesRes = await settleSingleOfflinePermit(ctx, principal, itemOpId, asg, permit, claimedCapturedAtMs, gateId, nowMs);
+      const sesRes = await settleSingleOfflinePermit(ctx, principal, itemOpId, asg, permit, claimedCapturedAtMs, gateId, nowMs, permitHash, captureFingerprint);
       outcomes.push({ operationId: itemOpId, ...sesRes });
     } catch (err) {
       outcomes.push({
@@ -1604,7 +1660,9 @@ async function settleSingleOfflinePermit(
   },
   claimedCapturedAtMs: number,
   gateId: string,
-  nowMs: number
+  nowMs: number,
+  permitHash: string,
+  captureFingerprint: string
 ): Promise<{ ok: boolean; code: OutcomeCode; message: string; receiptSuffix?: string | null; requestId?: string | null }> {
   const preReceipt = shortReceiptSuffix();
   const preSnapId = `snp_${sha256Hex(`${itemOpId}:snp`).slice(0, 16)}`;
@@ -1631,10 +1689,34 @@ async function settleSingleOfflinePermit(
       tx.get(intRef),
     ]);
 
+    const [prior,shiftDoc,passDoc,controls,suppression] = await Promise.all([
+      tx.get(attemptRef),tx.get(ctx.db.collection('assignments').doc(asg.assignmentId)),
+      tx.get(ctx.db.collection('offlinePermits').doc(permitHash)),tx.get(ctx.db.collection('systemState').doc('controls')),
+      tx.get(ctx.db.collection('suppressions').doc(attRef.id))
+    ]);
+    if (prior.exists) {
+      if (prior.get('actorUid')!==principal.uid || prior.get('requestFingerprint')!==captureFingerprint)
+        throw new ApiError(409,OUTCOME_CODES.OPERATION_CONFLICT,'Operation conflict.');
+      return {ok:prior.get('ok'),code:prior.get('code'),message:prior.get('message'),...prior.get('result')};
+    }
+    const shift = shiftDoc.data() as AssignmentRecord;
+    const room = sesSnap.data() as SessionRecord;
+    const event = evSnap.data() as EventRecord;
+    if (!shift || !['active','closed'].includes(shift.status) || shift.operatorUid!==principal.uid || shift.rehearsal ||
+        shift.eventId!==permit.eventId || !shift.sessionIds.includes(permit.sessionId) || shift.gateId!==gateId || !shift.offlineAllowed)
+      throw new ApiError(403,OUTCOME_CODES.SHIFT_REVOKED,'Review this assignment before accepting a capture.');
+    if (controls.get('scanningPaused')) throw new ApiError(503,OUTCOME_CODES.SCANNING_PAUSED,'Scanning paused.');
+    if (!event || !room || event.rehearsal || event.lifecycle==='cancelled' || room.status==='cancelled' ||
+        room.eventId!==event.eventId || !room.gates.some(g=>g.gateId===gateId) || !event.policy.offlineAllowed || !room.offlineAllowed ||
+        passDoc.get('status')!=='active' || suppression.exists)
+      throw new ApiError(409,OUTCOME_CODES.CANCELLED,'This offline approval is no longer available.');
+    if (nowMs >= Math.min(room.settlementDeadlineMs,shift.settlementDeadlineMs) || claimedCapturedAtMs < Math.max(room.entryOpenAtMs, shift.startsAtMs, Number(passDoc.get('createdAtMs'))) ||
+        claimedCapturedAtMs >= Math.min(room.entryCloseAtMs,shift.endsAtMs) || claimedCapturedAtMs > nowMs + 60_000)
+      throw new ApiError(409,OUTCOME_CODES.SETTLEMENT_EXPIRED,'Outside the permitted capture or settlement window.');
     if (attSnap.exists) {
       const ex = attSnap.data() as AttendanceRecord;
       const out = { ok: true, code: OUTCOME_CODES.ALREADY_CHECKED_IN, message: 'Duplicate offline capture — earlier check-in kept.', receiptSuffix: ex.receiptSuffix };
-      tx.set(attemptRef, { operationId: itemOpId, actorUid: principal.uid, eventId: permit.eventId, sessionId: permit.sessionId, gateId, ok: out.ok, code: out.code, message: out.message, result: { receiptSuffix: ex.receiptSuffix }, claimedCapturedAtMs, receivedAtMs: nowMs, isOffline: true });
+      tx.set(attemptRef, { operationId: itemOpId, requestFingerprint: captureFingerprint, actorUid: principal.uid, eventId: permit.eventId, sessionId: permit.sessionId, gateId, ok: out.ok, code: out.code, message: out.message, result: { receiptSuffix: ex.receiptSuffix }, claimedCapturedAtMs, receivedAtMs: nowMs, isOffline: true });
       return out;
     }
 
@@ -1644,11 +1726,30 @@ async function settleSingleOfflinePermit(
 
     if (!grant || grant.status === 'revoked') {
       const out = { ok: false, code: OUTCOME_CODES.CANCELLED, message: 'Approval was withdrawn.' };
-      tx.set(attemptRef, { operationId: itemOpId, actorUid: principal.uid, eventId: permit.eventId, sessionId: permit.sessionId, gateId, ok: false, code: out.code, message: out.message, result: {}, claimedCapturedAtMs, receivedAtMs: nowMs, isOffline: true });
+      tx.set(attemptRef, { operationId: itemOpId, requestFingerprint: captureFingerprint, actorUid: principal.uid, eventId: permit.eventId, sessionId: permit.sessionId, gateId, ok: false, code: out.code, message: out.message, result: {}, claimedCapturedAtMs, receivedAtMs: nowMs, isOffline: true });
       return out;
     }
 
+    if (grant.status!=='active' || grant.subjectUid!==permit.subjectUid || grant.sessionId!==ses.sessionId ||
+        permit.policyVersion!==ev.activePolicyVersion || permit.destinationRevision!==ev.destinationRevision)
+      throw new ApiError(409,OUTCOME_CODES.POLICY_CHANGED,'The approval is no longer current.');
+    if (permit.profileRevision!==profSnap.get('profileRevision')) throw new ApiError(409,OUTCOME_CODES.PROFILE_STALE,'Profile changed. Request a new approval.');
+    if (ev.policy.requireVerifiedAffiliation) {
+      const aff = grant.affiliationId ? await tx.get(profRef.collection('affiliations').doc(grant.affiliationId)) : null;
+      checkAffiliation(ev,aff?.data() as AffiliationRecord | undefined);
+    }
+    if (ses.requireRegistration) {
+      const registrations = await tx.get(ctx.db.collection('registrations').where('eventId','==',ev.eventId).where('claimedByUid','==',permit.subjectUid));
+      if (!registrations.docs.some(d=>d.get('status')==='claimed' && (!d.get('sessionId') || d.get('sessionId')===ses.sessionId)))
+        throw new ApiError(409,OUTCOME_CODES.REGISTRATION_REQUIRED,'Registration required.');
+    }
     if (permit.decisionMode === 'manual') {
+      const pointer = await tx.get(ctx.db.collection('requestPointers').doc(ses.sessionId+'_'+permit.subjectUid));
+      if (pointer.get('status')==='pending' && pointer.get('deadlineAtMs')>nowMs) {
+        const result = {ok:true,code:OUTCOME_CODES.WAIT_FOR_APPROVAL,message:'Already awaiting review.',requestId:pointer.get('requestId')};
+        tx.set(attemptRef,{operationId:itemOpId,requestFingerprint:captureFingerprint,actorUid:principal.uid,eventId:ev.eventId,sessionId:ses.sessionId,gateId,...result,result:{requestId:result.requestId},claimedCapturedAtMs,receivedAtMs:nowMs,isOffline:true});
+        return result;
+      }
       // C08: Queued manual review gets separate 12h review window; never counts as confirmed!
       const deadlineAtMs = Math.min(permit.manualReviewDeadlineMs, nowMs + ev.policy.offlineManualReviewWindowHours * 3600_000);
       const retentionUntilMs = ev.endAtMs + ev.policy.retentionDays * 86_400_000;
@@ -1709,11 +1810,16 @@ async function settleSingleOfflinePermit(
         createdAtMs: nowMs,
         decidedAtMs: null,
       });
+      tx.set(ctx.db.collection('scannerProjections').doc(principal.uid).collection('items').doc(itemOpId),{
+        operationId:itemOpId,eventId:ev.eventId,sessionId:ses.sessionId,gateId,matchingPhrase:prePhrase,sessionName:ses.name,
+        code:OUTCOME_CODES.WAIT_FOR_APPROVAL,status:'pending',receiptSuffix:null,earlierAcceptedAtMs:null,earlierGateLabel:null,updatedAtMs:nowMs
+      } satisfies ScannerOutcomeProjection);
       const out = { ok: true, code: OUTCOME_CODES.WAIT_FOR_APPROVAL, message: 'Awaiting student review decision.', requestId: preReqId };
-      tx.set(attemptRef, { operationId: itemOpId, actorUid: principal.uid, eventId: ev.eventId, sessionId: ses.sessionId, gateId, ok: true, code: out.code, message: out.message, result: { requestId: preReqId }, claimedCapturedAtMs, receivedAtMs: nowMs, isOffline: true });
+      tx.set(attemptRef, { operationId: itemOpId, requestFingerprint: captureFingerprint, actorUid: principal.uid, eventId: ev.eventId, sessionId: ses.sessionId, gateId, ok: true, code: out.code, message: out.message, result: { requestId: preReqId }, claimedCapturedAtMs, receivedAtMs: nowMs, isOffline: true });
       return out;
     }
 
+    const reserved = ev.policy.waitlistEnabled && (await tx.get(ctx.db.collection('registrations').doc(attRef.id))).get('reservedSeat')===true;
     // Advance offline permit settlement
     const profile = profSnap.data() as ProfileRecord;
     const affSnap = grant.affiliationId
@@ -1729,13 +1835,13 @@ async function settleSingleOfflinePermit(
     });
     if (!proj.ok) {
       const out = { ok: false, code: OUTCOME_CODES.NEEDS_ATTENDEE_ACTION, message: 'Profile no longer meets required fields.' };
-      tx.set(attemptRef, { operationId: itemOpId, actorUid: principal.uid, eventId: ev.eventId, sessionId: ses.sessionId, gateId, ok: false, code: out.code, message: out.message, result: {}, claimedCapturedAtMs, receivedAtMs: nowMs, isOffline: true });
+      tx.set(attemptRef, { operationId: itemOpId, requestFingerprint: captureFingerprint, actorUid: principal.uid, eventId: ev.eventId, sessionId: ses.sessionId, gateId, ok: false, code: out.code, message: out.message, result: {}, claimedCapturedAtMs, receivedAtMs: nowMs, isOffline: true });
       return out;
     }
 
-    if (ses.capacityMode !== 'open' && ses.remainingSeats != null && ses.remainingSeats <= 0) {
+    if (!reserved && ses.capacityMode !== 'open' && ses.remainingSeats != null && ses.remainingSeats <= 0) {
       const out = { ok: false, code: OUTCOME_CODES.SESSION_FULL, message: 'Session full when offline capture settled.' };
-      tx.set(attemptRef, { operationId: itemOpId, actorUid: principal.uid, eventId: ev.eventId, sessionId: ses.sessionId, gateId, ok: false, code: out.code, message: out.message, result: {}, claimedCapturedAtMs, receivedAtMs: nowMs, isOffline: true });
+      tx.set(attemptRef, { operationId: itemOpId, requestFingerprint: captureFingerprint, actorUid: principal.uid, eventId: ev.eventId, sessionId: ses.sessionId, gateId, ok: false, code: out.code, message: out.message, result: {}, claimedCapturedAtMs, receivedAtMs: nowMs, isOffline: true });
       return out;
     }
 
@@ -1788,7 +1894,7 @@ async function settleSingleOfflinePermit(
     });
     tx.update(grantRef, { status: 'consumed', snapshotRef: preSnapId });
     tx.update(sesRef, {
-      remainingSeats: ses.remainingSeats != null ? ses.remainingSeats - 1 : null,
+      remainingSeats: ses.remainingSeats != null ? ses.remainingSeats - (reserved?0:1) : null,
       confirmedCount: (ses.confirmedCount ?? 0) + 1,
     });
     if (hasSheet) {
@@ -1815,7 +1921,7 @@ async function settleSingleOfflinePermit(
     }
 
     const out = { ok: true, code: OUTCOME_CODES.CHECKED_IN, message: 'Offline capture confirmed.', receiptSuffix: preReceipt };
-    tx.set(attemptRef, { operationId: itemOpId, actorUid: principal.uid, eventId: ev.eventId, sessionId: ses.sessionId, gateId, ok: true, code: out.code, message: out.message, result: { receiptSuffix: preReceipt }, claimedCapturedAtMs, receivedAtMs: nowMs, isOffline: true });
+    tx.set(attemptRef, { operationId: itemOpId, requestFingerprint: captureFingerprint, actorUid: principal.uid, eventId: ev.eventId, sessionId: ses.sessionId, gateId, ok: true, code: out.code, message: out.message, result: { receiptSuffix: preReceipt }, claimedCapturedAtMs, receivedAtMs: nowMs, isOffline: true });
     return out;
   }, { maxAttempts: 25 });
 }

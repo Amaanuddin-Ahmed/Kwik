@@ -56,13 +56,14 @@ export function validateServerEnv(raw: RawEnvMap): EnvValidationResult {
     errors.push('local_test_sink export adapter is strictly forbidden in production.');
   }
 
-  if (env === 'production' && (raw['FIRESTORE_EMULATOR_HOST'] || raw['FIREBASE_AUTH_EMULATOR_HOST'])) {
-    errors.push('Emulator host variables must not be set in production.');
+  if ((env === 'production' || env === 'staging') && (raw['FIRESTORE_EMULATOR_HOST'] || raw['FIREBASE_AUTH_EMULATOR_HOST'])) {
+    errors.push('Emulator host variables are only for development or test.');
   }
 
   const credKey = (raw['KWIK_CREDENTIAL_KEY_B64'] ?? '').trim();
-  if (env === 'production' && credKey.length < 32) {
-    errors.push('KWIK_CREDENTIAL_KEY_B64 must be configured with a strong 32-byte key in production.');
+  if (env === 'staging' && projectId?.startsWith('demo-')) errors.push('Use a dedicated staging project.');
+  if ((env === 'production' || env === 'staging' || sheetAdapter === 'google_sheets') && !/^[A-Za-z0-9+/]{43}=$/.test(credKey)) {
+    errors.push('KWIK_CREDENTIAL_KEY_B64 must be configured with a strong 32-byte key encoded as base64.');
   } else if (!credKey && sheetAdapter === 'google_sheets') {
     errors.push('KWIK_CREDENTIAL_KEY_B64 is required when KWIK_SHEET_ADAPTER=google_sheets.');
   }
@@ -129,7 +130,10 @@ export function validatePublicClientEnv(raw: {
     errors.push('Production API base URL must use https://.');
   }
 
-  if (env === 'production' && raw.useEmulators === 'true') {
+  if (env === 'staging' && (projectId?.startsWith('demo-') || !apiUrl.startsWith('https://'))) {
+    errors.push('Staging needs a dedicated project and HTTPS API.');
+  }
+  if ((env === 'production' || env === 'staging') && raw.useEmulators !== 'false') {
     errors.push('Production client must not enable Firebase emulators.');
   }
 

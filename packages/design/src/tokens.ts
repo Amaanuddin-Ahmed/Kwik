@@ -159,9 +159,7 @@ export function contrastRatio(fgHex: string, bgHex: string): number {
  */
 export const KWIK_LOGO_SVG_PATH = {
   viewBox: '0 0 36 36',
-  stem: 'M8 5.5v25',
-  upperArm: 'M12.5 21.5L26 11',
-  lowerArmTop: 'M16.5 18.5L21 23',
-  lowerArmBottom: 'M24.2 26.2L27.5 30.5',
-  notchCircle: { cx: 22.8, cy: 24.4, r: 2.3 },
+  ticket: 'M11 1H25Q35 1 35 11V14.6C30.8 14.6 30.8 21.4 35 21.4V25Q35 35 25 35H11Q1 35 1 25V21.4C5.2 21.4 5.2 14.6 1 14.6V11Q1 1 11 1Z',
+  letter: 'M10 8.5Q10 7 11.5 7H15.3V18.1L21 12.3Q21.7 11.5 23 11.5H28L20 19.5L28 28H22.6Q21.3 28 20.4 27L15.3 21.3V26.4Q15.3 28 13.7 28H10Z',
+  fold: 'M15.3 18.1L21 12.3Q21.7 11.5 23 11.5H28L20 19.5L17.7 22L15.3 19.4Z',
 } as const;
