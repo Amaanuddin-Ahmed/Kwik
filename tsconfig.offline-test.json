@@ -1,0 +1,17 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "./apps/mobile/src",
+    "outDir": "./apps/mobile/dist-test",
+    "declaration": false,
+    "declarationMap": false,
+    "sourceMap": false
+  },
+  "include": [
+    "apps/mobile/src/offline/types.ts",
+    "apps/mobile/src/offline/migrations.ts",
+    "apps/mobile/src/offline/queue.ts",
+    "apps/mobile/src/offline/drain.ts",
+    "apps/mobile/src/lib/brightness.ts"
+  ]
+}

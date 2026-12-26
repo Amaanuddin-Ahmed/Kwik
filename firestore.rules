@@ -1,0 +1,952 @@
+rules_version = '2';
+
+// ===============================================================
+// kwik | MGIT edition (Version 2) — Cloud Firestore Security Rules (Prototype)
+// ===============================================================
+//
+// Trust Boundary & Architecture:
+//   - ALL writes (create, update, delete) happen exclusively through the
+//     authenticated server API (`services/api`) using the Firebase Admin SDK.
+//   - Clients (mobile & web) NEVER mutate Firestore documents directly.
+//   - Schema validation (types, required fields, string/list bounds, enums,
+//     state transitions, immutability, timestamps, and RBAC) is enforced
+//     server-side via `@kwik/contracts` and `@kwik/domain` inside atomic
+//     Admin SDK transactions.
+//   - Therefore, domain `isValid*` write validators (and `uidUnchanged` /
+//     `uidNotModified`) are intentionally omitted here because every match
+//     block enforces `allow write: if false;`. If ANY direct client write is
+//     ever added in the future, it MUST apply the full Validator Function
+//     Pattern on both `create` and `update`, strict allowed-field checks,
+//     string/list size bounds, immutable-field protection, and ownership/RBAC
+//     authorization checks.
+//   - Unauthenticated public event previews are served via controlled HTTP
+//     endpoint `services/api` (`GET /v1/public/events/:code`), NOT via
+//     direct Firestore reads. No rule grants `allow read: if true`.
+//   - Note on Auth Providers: `isAuthenticated()` requires `request.auth != null`.
+//     Ensure anonymous sign-in remains disabled in Firebase Auth, or tighten
+//     `isAuthenticated()` to exclude `anonymous` tokens and require verified
+//     identities before production launch.
+//
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Collection: accounts
+// Document ID: {uid}
+// Access: Owner read only; server-only write
+// Fields:
+//   - uid: string (required, immutable) - Firebase Auth UID matching doc ID
+//   - email: string (required, PII) - account email address
+//   - emailVerified: bool (required) - verification status
+//   - status: string (required, enum) - account lifecycle state
+//   - createdAtMs: int (required, immutable) - creation epoch ms
+//   - updatedAtMs: int (required) - last update epoch ms
+//
+// Collection: profiles
+// Document ID: {uid}
+// Access: Owner read only; server-only write
+// Fields:
+//   - uid: string (required, immutable) - Firebase Auth UID matching doc ID
+//   - displayName: string (required, bounded) - student/user display name
+//   - bio: string (optional, grapheme-bounded) - user pass bio
+//   - contact/identity fields (PII) - strictly owner-only; never shared here
+//   - updatedAtMs: int (required) - last update epoch ms
+//
+// Subcollection: profiles/{uid}/affiliations
+// Document ID: {affId}
+// Access: Owner read only; server-only write
+// Fields:
+//   - institutionKey: string (required) - affiliated institution identifier
+//   - role/status/verification metadata (PII possible) - owner-only
+//   - verifiedAtMs: int (optional) - affiliation verification epoch ms
+//
+// Collection: institutions
+// Document ID: {institutionKey}
+// Access: Authenticated read (no PII); server-only write
+// Fields (public display metadata ONLY — zero PII, zero admin emails/UIDs):
+//   - name: string (required) - institution display name
+//   - campus: string (optional) - campus label
+//   - timezone: string (required) - IANA timezone identifier
+//   - verified: bool (required) - platform verification flag
+//
+// Collection: clubs
+// Document ID: {clubId}
+// Access: Authenticated read (no PII); server-only write
+// Fields (public display metadata ONLY — zero owner UID, zero private emails):
+//   - name: string (required) - club display name
+//   - institutionKey: string (required) - parent institution key
+//   - description/branding fields (optional, non-PII)
+//
+// Collection: clubs_private
+// Document ID: {clubId}
+// Access: Server API only (deny all client read/write)
+// Fields: owner UID, private contact emails, billing/internal settings
+//
+// Collection: memberships
+// Document ID: {membershipId}
+// Access: Read only where resource.data.uid == request.auth.uid; server write
+// Client query: where('uid', '==', auth.uid) [+ optional where('status', '==', ...)]
+// Fields:
+//   - uid: string (required, immutable) - member Firebase Auth UID
+//   - clubId: string (required, immutable) - club identifier
+//   - role: string (required, enum) - role within club (server-controlled)
+//   - status: string (required, enum) - membership lifecycle state
+//   - createdAtMs: int (required, immutable)
+//
+// Collection: events
+// Document ID: {eventId}
+// Access: Server API only (private events & role checks enforced by API)
+// Server query index: (clubId ASC, startAtMs ASC)
+//
+// Collection: policyVersions
+// Document ID: {policyVersionId}
+// Access: Server API only (consent policy definitions served via API)
+//
+// Collection: publicEvents
+// Document ID: {eventCode}
+// Access: Authenticated single-doc `get` ONLY when visibility == 'public';
+//         `list` denied; server-only write
+// Fields (strictly published public fields — zero PII, zero roster,
+//         zero volunteer codes, zero meeting links):
+//   - visibility: string (required, enum: 'public' | ...) - publication gate
+//   - title: string (required) - public event title
+//   - clubId/institutionKey/schedule/timezone display fields (non-PII)
+//
+// Collection: sessions
+// Document ID: {sessionId}
+// Access: Server API only (server index: eventId ASC, startAtMs ASC)
+//
+// Collection: invites
+// Document ID: {inviteHash}
+// Access: Server API only (hashed invitation tokens)
+//
+// Collection: assignments
+// Document ID: {assignmentId}
+// Access: Read only where resource.data.operatorUid == request.auth.uid; server write
+// Client query: where('operatorUid', '==', auth.uid) [+ orderBy('startsAtMs', 'asc')]
+// Server query index: (eventId ASC, status ASC)
+// Fields:
+//   - operatorUid: string (required, immutable) - assigned volunteer Auth UID
+//   - eventId: string (required, immutable) - event identifier
+//   - sessionId: string (optional) - scoped session identifier
+//   - status: string (required, enum) - assignment status
+//   - startsAtMs: int (required) - assignment window start epoch ms
+//   - endsAtMs: int (required) - assignment window end epoch ms
+//
+// Collection: registrations
+// Document ID: {regId}
+// Access: Server API only
+//
+// Collection: rosterImports
+// Document ID: {importId}
+// Access: Server API only (contains imported roster PII)
+//
+// Collection: presentations
+// Document ID: {tokenHash}
+// Access: Server API only (ephemeral QR presentation token hashes)
+//
+// Collection: offlinePermits
+// Document ID: {permitHash}
+// Access: Server API only (hashed offline capture permits)
+//
+// Collection: grants
+// Document ID: {grantId}
+// Access: Read only where resource.data.subjectUid == request.auth.uid; server write
+// Fields (MUST contain zero third-party PII or secrets):
+//   - subjectUid: string (required, immutable) - student Auth UID
+//   - eventId/sessionId/policyVersionId/grantedFields/status/timestamps
+//
+// Collection: snapshots
+// Document ID: {snapshotId}
+// Access: Server API only (retention, redaction, and role checks enforced by API)
+//
+// Collection: attempts
+// Document ID: {operationId}
+// Access: Server API only (recovery via role-checked getAttempt API)
+//
+// Collection: requests
+// Document ID: {requestId}
+// Access: Server API only (raw request docs may contain observer IDs)
+// Server query index: (subjectUid ASC, status ASC, deadlineAtMs ASC)
+//
+// Collection: requestPointers
+// Document ID: {pointerId}
+// Access: Server API only
+//
+// Subcollection: inboxProjections/{subjectUid}/items
+// Document ID: {requestId}
+// Access: Owner read only (subjectUid == request.auth.uid); parent doc denied;
+//         server-only write
+// Client query: where('status', '==', ...) + orderBy('deadlineAtMs', 'asc')
+// Fields (student personal consent inbox projection):
+//   - status: string (required, enum) - request status
+//   - deadlineAtMs: int (required) - response deadline epoch ms
+//   - session/club/policy preview metadata scoped strictly to subject
+//
+// Subcollection: scannerProjections/{operatorUid}/items
+// Document ID: {operationId}
+// Access: Owner read only (operatorUid == request.auth.uid); parent doc denied;
+//         server-only write
+// Fields (neutral scanner outcome ONLY — NO email, phone, roll number, or bio):
+//   - status: string (required, enum) - neutral outcome status
+//   - matchingPhrase: string (optional) - short visual match phrase
+//   - sessionName: string (optional) - session label
+//   - receiptSuffix: string (optional) - short non-PII receipt suffix
+//   - decidedAt: timestamp/int (optional) - decision time
+//
+// Collection: attendance
+// Document ID: {attendanceId}
+// Access: Read only where resource.data.subjectUid == request.auth.uid; server write
+// Client query: where('subjectUid', '==', auth.uid) + orderBy('acceptedAtMs', 'desc')
+// Server query index: (sessionId ASC, acceptedAtMs DESC)
+// Note: Faculty reviewers, organizers, and volunteers CANNOT read individual
+//       attendance rows directly in Firestore (server API handles scoped views).
+// Fields (student receipt metadata ONLY — zero third-party PII or secrets):
+//   - subjectUid: string (required, immutable) - student Auth UID
+//   - sessionId: string (required, immutable) - session identifier
+//   - acceptedAtMs: int (required, immutable) - acceptance epoch ms
+//
+// Collection: scheduleLocks
+// Document ID: {lockId}
+// Access: Server API only
+//
+// Collection: visits
+// Document ID: {visitId}
+// Access: Read only where resource.data.subjectUid == request.auth.uid; server write
+// Fields (MUST contain zero third-party PII or secrets):
+//   - subjectUid: string (required, immutable) - student Auth UID
+//   - sessionId/state/timestamps
+//
+// Collection: integrations
+// Document ID: {integrationId}
+// Access: Server API only
+//
+// Collection: oauthStates
+// Document ID: {stateHash}
+// Access: Server API only
+//
+// Collection: providerCredentials
+// Document ID: {credId}
+// Access: Server API only (OAuth tokens & provider secrets)
+//
+// Collection: exportJobs
+// Document ID: {jobId}
+// Access: Server API only (server worker outbox)
+//
+// Collection: rowMap
+// Document ID: {rowMapId}
+// Access: Server API only (export row reservations)
+//
+// Collection: suppressions
+// Document ID: {suppressionId}
+// Access: Server API only (deletion suppression markers)
+//
+// Collection: cases
+// Document ID: {caseId}
+// Access: Read only where resource.data.subjectUid == request.auth.uid; server write
+// Server query index: (clubId ASC, status ASC, createdAtMs ASC)
+// Note: MUST NOT store internal reviewer-only notes or third-party PII directly
+//       on the case document; keep internal moderation data server-side only.
+// Fields:
+//   - subjectUid: string (required, immutable) - affected student Auth UID
+//   - clubId: string (required, immutable) - club identifier
+//   - status: string (required, enum) - case lifecycle state
+//   - createdAtMs: int (required, immutable) - creation epoch ms
+//   - proposedPatch: map (optional, unindexed)
+//   - reason: string (optional, unindexed)
+//
+// Collection: audit
+// Document ID: {auditId}
+// Access: Server API only (immutable audit log)
+//
+// Collection: deviceReports
+// Document ID: {reportId}
+// Access: Server API only
+//
+// Collection: rateLimits
+// Document ID: {bucketKey}
+// Access: Server API only
+//
+// Collection: metrics
+// Document ID: {metricId}
+// Access: Server API only
+//
+// Collection: systemState
+// Document ID: {docId}
+// Access: Server API only
+//
+// --- Version 2 (MGIT edition) Collections ---
+//
+// Collection: clubsDirectory
+// Document ID: {directoryKey}
+// Access: Authenticated read (no PII); server-only write
+// Composite index: (institutionKey ASC, category ASC)
+// Fields (public institutional/campus club catalogue snapshots ONLY —
+//         zero live student memberships, zero PII, zero owner credentials):
+//   - key: string (required, immutable) - matches document ID {directoryKey}
+//   - institutionKey: string (required) - parent institution key
+//   - name: string (required) - club/chapter/unit display name
+//   - aliases: list<string> (required) - alternate names
+//   - scope: string (required) - campus or department scope label
+//   - department: string|null (optional) - department name
+//   - type: string (required, enum) - club, chapter, association, service, etc.
+//   - category: string (required, enum) - technical, creative, service, sports, professional
+//   - evidence: string (required, enum) - provenance classification
+//   - sources: list<string> (required) - source citation keys
+//   - sourceUrls: list<string> (required) - public institutional source URLs
+//   - activityConfirmed: bool (required) - confirmed active flag
+//   - activityReviewLabel: string (required) - review status display label
+//   - adminVerified: bool (required) - admin verification flag
+//   - trustedOwnerClubId: string|null (optional) - non-PII linked club ID
+//   - status: string (required, enum: 'active' | 'retired' | 'merged')
+//   - seedVersion: string (required) - catalogue seed revision
+//   - updatedAtMs: int (required) - last update epoch ms
+//
+// Collection: emailClaims
+// Document ID: {digest}
+// Access: Server API only (deny all client read/write)
+// Purpose: Keyed HMAC-SHA256 digests guaranteeing global uniqueness of active
+//          identity emails without exposing directory existence.
+//
+// Collection: rollClaims
+// Document ID: {digest}
+// Access: Server API only (deny all client read/write)
+// Purpose: Keyed HMAC-SHA256 digests scoped to `${institutionKey}:${rollSchemeKey}`
+//          guaranteeing institution-wide roll number uniqueness.
+//
+// Collection: identityOperations
+// Document ID: {operationId}
+// Access: Server API only (deny all client read/write)
+// Purpose: Recoverable Auth + Firestore multi-step workflow state (signup
+//          bootstrap, email change, account closure, roll correction).
+//
+// Subcollection: sessionRegistry/{uid}/sessions
+// Document ID: {sessionId}
+// Access: Owner read only (uid == request.auth.uid); parent doc denied;
+//         server-only write
+// Purpose: Active/revoked device sessions for per-device review & revocation.
+// Fields (NO raw refresh tokens, secrets, or session cookies):
+//   - sessionId: string (required, immutable) - matches document ID
+//   - uid: string (required, immutable) - account Auth UID matching parent path
+//   - deviceId: string (required, immutable) - client device identifier
+//   - deviceLabel: string (required) - human-readable device label
+//   - isEphemeral: bool (required) - temporary/private device flag
+//   - status: string (required, enum: 'active' | 'revoked')
+//   - createdAtMs: int (required, immutable) - session creation epoch ms
+//   - lastSeenAtMs: int (required) - last seen epoch ms
+//   - revokedAtMs: int|null (optional) - revocation epoch ms
+//
+// Subcollection: clubFollows/{uid}/items
+// Document ID: {directoryKey}
+// Access: Owner read only (uid == request.auth.uid); parent doc denied;
+//         server-only write
+// Purpose: Private club follows (never readable by other clubs or students).
+// Fields:
+//   - directoryKey: string (required, immutable) - matches document ID
+//   - institutionKey: string (required, immutable) - parent institution key
+//   - clubName: string (required) - snapshot club display name
+//   - followedAtMs: int (required, immutable) - follow timestamp epoch ms
+//
+// Collection: clubApplications
+// Document ID: {applicationId}
+// Access: Read only where resource.data.applicantUid == request.auth.uid;
+//         server-only write (club officers read via scoped server API)
+// Client query: where('applicantUid', '==', auth.uid)
+// Server query index: (clubId ASC, status ASC, createdAtMs DESC)
+// Note: Keep private club-internal review logs (e.g., private decisionNote)
+//       and internal reviewer identifiers off this applicant-readable document
+//       to avoid mixed-content leaks; store internal notes server-side only.
+// Fields:
+//   - applicationId: string (required, immutable) - matches document ID
+//   - directoryKey: string (required, immutable) - target catalogue entry key
+//   - clubId: string|null (optional) - linked club ID
+//   - clubName: string (required) - club display name
+//   - institutionKey: string (required, immutable) - institution key
+//   - applicantUid: string (required, immutable) - applicant Auth UID
+//   - applicantName: string (required) - applicant display name
+//   - reason: string (required) - application statement
+//   - sharedFields: list<string> (required) - disclosed field IDs
+//   - sharedValues: map (required) - disclosed field values snapshot
+//   - optionalProjectUrl: string|null (optional) - optional project link
+//   - status: string (required, enum: 'pending' | 'needs_clarification' | 'accepted' | 'declined')
+//   - reviewerUid: string|null (optional) - reviewer Auth UID (keep null/server-only if private)
+//   - decisionNote: string|null (optional) - MUST be applicant-safe only if present here
+//   - termMonths: int (required) - membership term duration
+//   - createdAtMs: int (required, immutable) - creation epoch ms
+//   - updatedAtMs: int (required) - last update epoch ms
+//
+// Collection: clubSuggestions
+// Document ID: {suggestionId}
+// Access: Read only where resource.data.submittedByUid == request.auth.uid;
+//         server-only write
+// Client query: where('submittedByUid', '==', auth.uid)
+// Note: Keep internal-only reviewer notes/UIDs off this submitter-readable
+//       document if they must remain hidden from the submitter.
+// Fields:
+//   - suggestionId: string (required, immutable) - matches document ID
+//   - institutionKey: string (required, immutable) - institution key
+//   - submittedByUid: string (required, immutable) - submitter Auth UID
+//   - name: string (required) - suggested club name
+//   - scope: string (required) - campus or department scope
+//   - category: string (required) - suggested category
+//   - entryType: string (required) - suggested entry type
+//   - sourceUrl: string (required) - supporting public URL
+//   - relationHint: string (required, enum) - duplicate/relationship hint
+//   - similarKeys: list<string> (required) - candidate existing directory keys
+//   - status: string (required, enum) - suggestion review status
+//   - reviewerUid: string|null (optional) - reviewer Auth UID (keep null/server-only if private)
+//   - reviewNote: string|null (optional) - MUST be submitter-safe only if present here
+//   - createdAtMs: int (required, immutable) - creation epoch ms
+//   - updatedAtMs: int (required) - last update epoch ms
+//
+// Collection: clubClaims
+// Document ID: {claimId}
+// Access: Server API only (deny all client read/write)
+// Purpose: Institutional club ownership verification queue.
+//
+// Collection: academicClaims
+// Document ID: {claimId}
+// Access: Read only where resource.data.uid == request.auth.uid;
+//         server-only write (campus verifiers read via server API only)
+// Client query: where('uid', '==', auth.uid)
+// Server query index: (institutionKey ASC, status ASC, createdAtMs ASC)
+// Note: Keep internal verifier-only notes/UIDs off this student-readable
+//       document if they must remain hidden from the student.
+// Fields:
+//   - claimId: string (required, immutable) - matches document ID
+//   - uid: string (required, immutable) - student Auth UID
+//   - affiliationId: string (required, immutable) - target affiliation ID
+//   - institutionKey: string (required, immutable) - institution key
+//   - rollSchemeKey: string (required, immutable) - roll numbering scheme key
+//   - maskedRoll: string (required) - masked roll identifier (no raw roll PII)
+//   - department/programme/year/semester/section: string (required)
+//   - status: string (required, enum: 'pending_review' | 'approved' | 'declined' | 'contested' | 'retired')
+//   - evidenceNote: string (required) - student-supplied claim note
+//   - reviewerUid: string|null (optional) - verifier Auth UID (keep null/server-only if private)
+//   - reviewReason: string|null (optional) - MUST be student-safe only if present here
+//   - createdAtMs: int (required, immutable) - creation epoch ms
+//   - updatedAtMs: int (required) - last update epoch ms
+//
+// Collection: campusVerifiers
+// Document ID: {uid}
+// Access: Server API only (deny all client read/write)
+// Purpose: Separate scoped campus verifier authority (never grants club admin
+//          or account/login takeover rights).
+//
+// Collection: waitlist
+// Document ID: {waitlistId}
+// Access: Read only where resource.data.subjectUid == request.auth.uid;
+//         server-only write
+// Client query: where('subjectUid', '==', auth.uid)
+// Server query index: (sessionId ASC, status ASC, createdAtMs ASC)
+// Fields:
+//   - waitlistId: string (required, immutable) - matches document ID
+//   - eventId: string (required, immutable) - event identifier
+//   - sessionId: string (required, immutable) - session identifier
+//   - subjectUid: string (required, immutable) - student Auth UID
+//   - position: int|null (optional) - exposed only when FIFO policy enabled
+//   - status: string (required, enum: 'waiting' | 'offered' | 'claimed' | 'withdrawn' | 'expired')
+//   - seatAlertsOptIn: bool (required) - seat alert preference
+//   - createdAtMs: int (required, immutable) - creation epoch ms
+//   - updatedAtMs: int (required) - last update epoch ms
+//
+// Collection: seatOffers
+// Document ID: {offerId}
+// Access: Read only where resource.data.subjectUid == request.auth.uid;
+//         server-only write
+// Client query: where('subjectUid', '==', auth.uid) [+ optional where('status', '==', ...)]
+// Fields:
+//   - offerId: string (required, immutable) - matches document ID
+//   - waitlistId: string (required, immutable) - source waitlist entry ID
+//   - eventId/eventTitle/sessionId/sessionName: string (required)
+//   - subjectUid: string (required, immutable) - student Auth UID
+//   - status: string (required, enum: 'active' | 'claimed' | 'declined' | 'expired')
+//   - expiresAtMs: int (required) - offer expiration epoch ms
+//   - createdAtMs: int (required, immutable) - creation epoch ms
+//   - decidedAtMs: int|null (optional) - decision epoch ms
+//
+// Subcollection: notifications/{uid}/items
+// Document ID: {notificationId}
+// Access: Owner read only (uid == request.auth.uid); parent doc denied;
+//         server-only write
+// Fields (must contain zero private club notes or third-party PII):
+//   - notificationId: string (required, immutable) - matches document ID
+//   - uid: string (required, immutable) - recipient Auth UID matching parent path
+//   - kind: string (required, enum) - notification category
+//   - title: string (required) - notification title
+//   - body: string (required) - notification summary body
+//   - targetRoute: string|null (optional) - in-app destination route
+//   - read: bool (required) - read state flag
+//   - createdAtMs: int (required, immutable) - creation epoch ms
+//
+// Collection: deletionSuppressions
+// Document ID: {uid}
+// Access: Server API only (deny all client read/write)
+// Purpose: Prevents stale callbacks or delayed retries from resurrecting a
+//          deleted or closed account.
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the caller holds a valid Firebase Auth token
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated caller owns the path-scoped resource
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Check if the authenticated caller matches a document's owner UID field.
+    // Pass the field expression directly (e.g., resource.data.uid) to avoid
+    // dynamic map indexing so Firestore's static query planner can validate
+    // equality filters in `list` queries cleanly.
+    function isDocOwnerByField(ownerUid) {
+      return isAuthenticated() && ownerUid == request.auth.uid;
+    }
+
+    // Check that a public event document exists and is explicitly published.
+    // Used solely on single-document `get` (never `list`).
+    function isPublicEvent() {
+      return resource != null && resource.data.visibility == 'public';
+    }
+
+    // ===============================================================
+    // 1. Default Deny Everything
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 2. Accounts (owner read only)
+    // ===============================================================
+    match /accounts/{uid} {
+      allow read: if isOwner(uid);
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // 3–4. Profiles & Affiliations (owner read only)
+    // ===============================================================
+    match /profiles/{uid} {
+      allow read: if isOwner(uid);
+      allow write: if false;
+
+      match /affiliations/{affId} {
+        allow read: if isOwner(uid);
+        allow write: if false;
+      }
+    }
+
+    // ===============================================================
+    // 5. Institutions (authenticated read; public metadata only, no PII)
+    // ===============================================================
+    match /institutions/{institutionKey} {
+      allow read: if isAuthenticated();
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // 6. Clubs (authenticated read; public metadata only, no owner UID/emails)
+    // ===============================================================
+    match /clubs/{clubId} {
+      allow read: if isAuthenticated();
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // 7. Clubs Private (server API only)
+    // ===============================================================
+    match /clubs_private/{clubId} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 8. Memberships (user reads only their own membership records)
+    // ===============================================================
+    match /memberships/{membershipId} {
+      allow read: if isDocOwnerByField(resource.data.uid);
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // 9. Events (server API only; enforces club/role/visibility scoping)
+    // ===============================================================
+    match /events/{eventId} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 10. Policy Versions (server API only)
+    // ===============================================================
+    match /policyVersions/{policyVersionId} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 11. Public Events (authenticated single-doc `get` only if public; no `list`)
+    // ===============================================================
+    match /publicEvents/{eventCode} {
+      allow get: if isAuthenticated() && isPublicEvent();
+      allow list: if false;
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // 12. Sessions (server API only)
+    // ===============================================================
+    match /sessions/{sessionId} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 13. Invites (server API only)
+    // ===============================================================
+    match /invites/{inviteHash} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 14. Assignments (volunteer reads only their own assignments)
+    // ===============================================================
+    match /assignments/{assignmentId} {
+      allow read: if isDocOwnerByField(resource.data.operatorUid);
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // 15. Registrations (server API only)
+    // ===============================================================
+    match /registrations/{regId} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 16. Roster Imports (server API only)
+    // ===============================================================
+    match /rosterImports/{importId} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 17. Presentations (server API only)
+    // ===============================================================
+    match /presentations/{tokenHash} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 18. Offline Permits (server API only)
+    // ===============================================================
+    match /offlinePermits/{permitHash} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 19. Grants (student reads only their own grants)
+    // ===============================================================
+    match /grants/{grantId} {
+      allow read: if isDocOwnerByField(resource.data.subjectUid);
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // 20. Snapshots (server API only; enforces retention & redaction)
+    // ===============================================================
+    match /snapshots/{snapshotId} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 21. Attempts (server API only; recovery via getAttempt)
+    // ===============================================================
+    match /attempts/{operationId} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 22. Requests (server API only; clients read projections below)
+    // ===============================================================
+    match /requests/{requestId} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 23. Request Pointers (server API only)
+    // ===============================================================
+    match /requestPointers/{pointerId} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 24. Inbox Projections (student personal real-time inbox; owner read only)
+    // ===============================================================
+    match /inboxProjections/{subjectUid} {
+      allow read, write: if false;
+
+      match /items/{requestId} {
+        allow read: if isOwner(subjectUid);
+        allow write: if false;
+      }
+    }
+
+    // ===============================================================
+    // 25. Scanner Projections (limited neutral outcomes; operator read only)
+    // ===============================================================
+    match /scannerProjections/{operatorUid} {
+      allow read, write: if false;
+
+      match /items/{operationId} {
+        allow read: if isOwner(operatorUid);
+        allow write: if false;
+      }
+    }
+
+    // ===============================================================
+    // 26. Attendance (student reads only their own canonical receipt metadata)
+    // ===============================================================
+    match /attendance/{attendanceId} {
+      allow read: if isDocOwnerByField(resource.data.subjectUid);
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // 27. Schedule Locks (server API only)
+    // ===============================================================
+    match /scheduleLocks/{lockId} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 28. Visits (student reads only their own visit records)
+    // ===============================================================
+    match /visits/{visitId} {
+      allow read: if isDocOwnerByField(resource.data.subjectUid);
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // 29. Integrations (server API only)
+    // ===============================================================
+    match /integrations/{integrationId} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 30. OAuth States (server API only)
+    // ===============================================================
+    match /oauthStates/{stateHash} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 31. Provider Credentials (server API only)
+    // ===============================================================
+    match /providerCredentials/{credId} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 32. Export Jobs (server API only)
+    // ===============================================================
+    match /exportJobs/{jobId} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 33. Row Map (server API only)
+    // ===============================================================
+    match /rowMap/{rowMapId} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 34. Suppressions (server API only)
+    // ===============================================================
+    match /suppressions/{suppressionId} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 35. Cases (student reads only their own cases)
+    // ===============================================================
+    match /cases/{caseId} {
+      allow read: if isDocOwnerByField(resource.data.subjectUid);
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // 36. Audit (server API only)
+    // ===============================================================
+    match /audit/{auditId} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 37. Device Reports (server API only)
+    // ===============================================================
+    match /deviceReports/{reportId} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 38. Rate Limits (server API only)
+    // ===============================================================
+    match /rateLimits/{bucketKey} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 39. Metrics (server API only)
+    // ===============================================================
+    match /metrics/{metricId} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 40. System State (server API only)
+    // ===============================================================
+    match /systemState/{docId} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // Version 2 — kwik | MGIT edition Collections
+    // ===============================================================
+
+    // ===============================================================
+    // 41. Clubs Directory (authenticated read; public catalogue snapshots only,
+    //     zero live student memberships, zero PII, zero owner credentials)
+    // ===============================================================
+    match /clubsDirectory/{directoryKey} {
+      allow read: if isAuthenticated();
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // 42. Email Claims (server API only; keyed HMAC-SHA256 digests)
+    // ===============================================================
+    match /emailClaims/{digest} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 43. Roll Claims (server API only; institution+scheme HMAC-SHA256 digests)
+    // ===============================================================
+    match /rollClaims/{digest} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 44. Identity Operations (server API only; multi-step Auth+DB state)
+    // ===============================================================
+    match /identityOperations/{operationId} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 45. Session Registry (owner read only; per-device review & revocation)
+    // ===============================================================
+    match /sessionRegistry/{uid} {
+      allow read, write: if false;
+
+      match /sessions/{sessionId} {
+        allow read: if isOwner(uid);
+        allow write: if false;
+      }
+    }
+
+    // ===============================================================
+    // 46. Club Follows (owner read only; strictly private to the student)
+    // ===============================================================
+    match /clubFollows/{uid} {
+      allow read, write: if false;
+
+      match /items/{directoryKey} {
+        allow read: if isOwner(uid);
+        allow write: if false;
+      }
+    }
+
+    // ===============================================================
+    // 47. Club Applications (applicant read only; officers use server API)
+    // ===============================================================
+    match /clubApplications/{applicationId} {
+      allow read: if isDocOwnerByField(resource.data.applicantUid);
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // 48. Club Suggestions (submitter read only)
+    // ===============================================================
+    match /clubSuggestions/{suggestionId} {
+      allow read: if isDocOwnerByField(resource.data.submittedByUid);
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // 49. Club Claims (server API only; institutional ownership queue)
+    // ===============================================================
+    match /clubClaims/{claimId} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 50. Academic Claims (student read only; verifiers use server API)
+    // ===============================================================
+    match /academicClaims/{claimId} {
+      allow read: if isDocOwnerByField(resource.data.uid);
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // 51. Campus Verifiers (server API only; separate scoped verifier role)
+    // ===============================================================
+    match /campusVerifiers/{uid} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 52. Waitlist (subject read only)
+    // ===============================================================
+    match /waitlist/{waitlistId} {
+      allow read: if isDocOwnerByField(resource.data.subjectUid);
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // 53. Seat Offers (subject read only)
+    // ===============================================================
+    match /seatOffers/{offerId} {
+      allow read: if isDocOwnerByField(resource.data.subjectUid);
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // 54. Notifications (owner read only)
+    // ===============================================================
+    match /notifications/{uid} {
+      allow read, write: if false;
+
+      match /items/{notificationId} {
+        allow read: if isOwner(uid);
+        allow write: if false;
+      }
+    }
+
+    // ===============================================================
+    // 55. Deletion Suppressions (server API only; prevents account resurrection)
+    // ===============================================================
+    match /deletionSuppressions/{uid} {
+      allow read, write: if false;
+    }
+  }
+}

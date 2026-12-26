@@ -1,0 +1,45 @@
+{
+  "name": "kwik-workspace",
+  "private": true,
+  "type": "module",
+  "version": "0.1.0",
+  "description": "kwik — One pass. Quick entry. Your choice. Campus event check-in monorepo.",
+  "workspaces": [
+    "packages/*",
+    "services/*",
+    "apps/web"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "typecheck:mobile": "npx tsc -p apps/mobile/tsconfig.json --noEmit",
+    "build": "npm run build --workspace=@kwik/contracts && npm run build --workspace=@kwik/domain && npm run build --workspace=@kwik/design && npm run build --workspace=@kwik/worker && npm run build --workspace=@kwik/api && npm run build --workspace=@kwik/web",
+    "build:packages": "npm run build --workspace=@kwik/contracts && npm run build --workspace=@kwik/domain && npm run build --workspace=@kwik/design",
+    "build:services": "npm run build --workspace=@kwik/worker && npm run build --workspace=@kwik/api",
+    "build:web": "npm run build --workspace=@kwik/web",
+    "verify:env": "node --experimental-strip-types scripts/verify-env.ts",
+    "seed": "node --experimental-strip-types scripts/seed.ts",
+    "reset": "node --experimental-strip-types scripts/reset.ts",
+    "dev:api": "npm run dev --workspace=@kwik/api",
+    "dev:web": "npm run dev --workspace=@kwik/web",
+    "dev:mobile": "npm --prefix apps/mobile start",
+    "emulators": "npx -y firebase-tools@14.27.0 emulators:start --only auth,firestore --project demo-kwik-local",
+    "test:unit": "node --test --experimental-strip-types tests/unit/*.test.ts",
+    "test:offline": "node --test --experimental-strip-types tests/offline/*.test.ts",
+    "test:worker": "node --test --experimental-strip-types tests/worker/*.test.ts",
+    "test:rules": "npx -y firebase-tools@14.27.0 emulators:exec --only firestore --project demo-kwik-local \"node --test --experimental-strip-types tests/rules/*.test.ts\"",
+    "test:integration": "npx -y firebase-tools@14.27.0 emulators:exec --only auth,firestore --project demo-kwik-local \"node --test --test-concurrency=1 --experimental-strip-types tests/integration/*.test.ts\"",
+    "test:mgit": "npx -y firebase-tools@14.27.0 emulators:exec --only auth,firestore --project demo-kwik-local \"node --test --experimental-strip-types tests/integration/mgit-k-cases.test.ts\"",
+    "test:all": "npm run test:unit && npm run test:offline && npm run test:worker && npm run test:rules && npm run test:integration",
+    "demo:walkthrough": "npx -y firebase-tools@14.27.0 emulators:exec --only auth,firestore --project demo-kwik-local \"node --experimental-strip-types scripts/demo-walkthrough.ts\"",
+    "demo:mgit": "npx -y firebase-tools@14.27.0 emulators:exec --only auth,firestore --project demo-kwik-local \"node --experimental-strip-types scripts/demo-mgit-walkthrough.ts\""
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^4.0.1",
+    "@types/node": "^24.0.0",
+    "firebase": "^11.9.0",
+    "typescript": "^5.8.3"
+  }
+}

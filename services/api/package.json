@@ -1,0 +1,25 @@
+{
+  "name": "@kwik/api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "types": "./dist/index.d.ts",
+  "dependencies": {
+    "@kwik/contracts": "0.1.0",
+    "@kwik/domain": "0.1.0",
+    "@kwik/worker": "0.1.0",
+    "firebase-admin": "^14.7.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "dev": "node --experimental-strip-types src/server.ts",
+    "start": "node dist/server.js"
+  }
+}
